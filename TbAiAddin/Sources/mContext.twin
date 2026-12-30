@@ -1,0 +1,496 @@
+' mContext -- builds the context the add-in sends to the AI about the code
+' the user is working on.
+' The context itself is the AiContext class.
+
+Public Module mContext
+
+    ' How much of the project is sent.
+    Public Const SCOPE_SELECTION As String = "selection"
+    Public Const SCOPE_FILE As String = "file"
+    Public Const SCOPE_PROJECT As String = "project"
+
+    ' Local cap for the source attached to the first request, not a model window.
+    Public Const DEFAULT_SOURCE_CHAR_LIMIT As Long = 40000
+
+    ' The first open editor that is a code editor. ActiveEditors(0) is not
+    ' necessarily one: with a form open there are two tabs (the .twin source
+    ' and the .tbform designer), and the designer is not a CodeEditor. Taking
+    ' index 0 blindly sent no code at all, so the AI answered from generic
+    ' VB6 knowledge, and the write-back then silently did nothing. Every
+    ' caller that needs "the code the user is looking at" goes through this.
+    Public Function ActiveCodeEditor(ByVal host As Host) As CodeEditor
+        Set ActiveCodeEditor = Nothing
+        If host Is Nothing Then Exit Function
+        Dim i As Long
+        For i = 1 To host.ActiveEditors.Count
+            Dim editor As Editor
+            Set editor = host.ActiveEditors(i - 1)
+            If Not editor Is Nothing Then
+                If TypeOf editor Is CodeEditor Then
+                    Dim codeEditor As CodeEditor = editor
+                    Set ActiveCodeEditor = codeEditor
+                    Exit Function
+                End If
+            End If
+        Next
+    End Function
+
+    ' Match the requested live buffer, never another open code tab.
+    Public Function ExactCodeEditor(ByVal host As Host, ByVal sourcePath As String) As CodeEditor
+        On Error GoTo Unavailable
+        If host Is Nothing Then Exit Function
+        Dim item As Editor
+        Dim index As Long
+        For index = 0 To host.ActiveEditors.Count - 1
+            Set item = host.ActiveEditors(index)
+            If Not item Is Nothing Then
+                If TypeOf item Is CodeEditor Then
+                    Dim sourceEditor As CodeEditor
+                    Set sourceEditor = item
+                    If LCase$(VirtualPath(sourceEditor.Path)) = LCase$(VirtualPath(sourcePath)) Then
+                        Set ExactCodeEditor = sourceEditor
+                        Exit Function
+                    End If
+                End If
+            End If
+        Next
+    Unavailable:
+    End Function
+
+    Public Function UniqueOpenSourcePath(ByVal host As Host) As String
+        On Error GoTo Unavailable
+        Dim item As Editor
+        Dim index As Long, count As Long
+        Dim candidate As String
+        For index = 0 To host.ActiveEditors.Count - 1
+            Set item = host.ActiveEditors(index)
+            If Not item Is Nothing Then
+                If TypeOf item Is CodeEditor Then
+                    Dim sourceEditor As CodeEditor
+                    Set sourceEditor = item
+                    candidate = ProjectSourcePath(host, sourceEditor.Path)
+                    If Len(candidate) > 0 Then
+                        count = count + 1
+                        UniqueOpenSourcePath = candidate
+                    End If
+                End If
+            End If
+        Next
+        If count <> 1 Then UniqueOpenSourcePath = ""
+        Exit Function
+    Unavailable:
+        UniqueOpenSourcePath = ""
+    End Function
+
+    ' A fallback is permitted only when the project's own source is unique.
+    Public Function UniqueProjectSource(ByVal host As Host) As String
+        Dim listed As String = ListProjectFiles(host)
+        Dim lines() As String
+        lines = Split(listed, vbLf)
+        Dim candidate As String
+        Dim count As Long, index As Long
+        For index = 0 To UBound(lines)
+            If Left$(lines(index), 2) = "- " Then
+                Dim resolved As String
+                resolved = ProjectSourcePath(host, Mid$(lines(index), 3))
+                If Len(resolved) > 0 Then
+                    count = count + 1
+                    candidate = resolved
+                End If
+            End If
+        Next
+        If count = 1 Then UniqueProjectSource = candidate
+    End Function
+
+    ' Resolve an exact compiler/model path against the current project's own
+    ' source tree. No disk paths, parent traversal, Packages or References.
+    Public Function ProjectSourcePath(ByVal host As Host, ByVal requested As String) As String
+        On Error GoTo Failed
+        If host Is Nothing Then Exit Function
+        If host.CurrentProject Is Nothing Then Exit Function
+        Dim projectRoot As Folder
+        Set projectRoot = host.CurrentProject.RootFolder
+        If projectRoot Is Nothing Then Exit Function
+        Dim rootPath As String
+        rootPath = VirtualPath(projectRoot.Path)
+        If Len(rootPath) = 0 Then Exit Function
+        Dim wanted As String
+        wanted = VirtualPath(requested)
+        If LCase$(Left$(wanted, 8)) = "sources/" Then wanted = rootPath & "/" & wanted
+        If InStr(wanted, "..") > 0 Then Exit Function
+        If InStr(wanted, ":") > 0 Then Exit Function
+        Dim sourcePrefix As String
+        sourcePrefix = rootPath & "/Sources/"
+        If LCase$(Left$(wanted, Len(sourcePrefix))) <> LCase$(sourcePrefix) Then Exit Function
+        Dim item As FileSystemItem
+        Set item = host.FileSystem.ResolvePath("twinbasic:" & wanted)
+        If item Is Nothing Then Exit Function
+        If item.Type <> FileSystemItemType.FileTWIN And item.Type <> FileSystemItemType.FileBAS And _
+                item.Type <> FileSystemItemType.FileCLS Then Exit Function
+        If LCase$(VirtualPath(item.Path)) <> LCase$(wanted) Then Exit Function
+        ProjectSourcePath = VirtualPath(item.Path)
+        Exit Function
+    Failed:
+        ProjectSourcePath = ""
+    End Function
+
+    Public Function VirtualPath(ByVal path As String) As String
+        Dim text As String
+        text = Replace$(path, "\", "/")
+        If LCase$(Left$(text, 10)) = "twinbasic:" Then text = Mid$(text, 11)
+        VirtualPath = text
+    End Function
+
+    Private Const MAX_LISTED_FILES As Long = 120
+    Private Const MAX_LISTED_CHARS As Long = 6000
+
+    ' The context for the active editor, for the scope the user chose.
+    ' controlCatalog: the names of the controls this IDE actually offers,
+    ' read from the running toolbox; empty when it could not be read.
+    Public Function Build(ByVal host As Host, ByVal scope As String, _
+                          ByVal sourceCharLimit As Long, _
+                          Optional ByVal controlCatalog As String = "", _
+                          Optional ByVal modeInstruction As String = "", _
+                          Optional ByVal isToolAllowMode As Boolean = False) As AiContext
+        Dim result As New AiContext
+        result.Scope = scope
+        result.ControlCatalog = controlCatalog
+        Dim limit As Long = LimitChars(sourceCharLimit)
+
+        Dim codeEditor As CodeEditor
+        Set codeEditor = ActiveCodeEditor(host)
+        If Not codeEditor Is Nothing Then
+            result.FileName = FileNameOf(codeEditor.Path)
+            result.FilePath = codeEditor.Path
+        End If
+
+        Dim code As String = ""
+        If Not codeEditor Is Nothing Then
+            If scope = SCOPE_SELECTION Then
+                code = codeEditor.SelectedText
+            End If
+            If Len(code) = 0 Then
+                If scope = SCOPE_SELECTION Then result.Scope = SCOPE_FILE
+                ' Even in project scope the current file's code is sent, so
+                ' a question about "this code" still has its context.
+                code = codeEditor.Text
+            End If
+        End If
+
+        result.ProjectFiles = ListProjectFiles(host)
+        result.ProjectMeta = BuildProjectMeta(host)
+
+        If Len(code) > limit Then
+            code = Left$(code, limit)
+            result.Truncated = True
+        End If
+        result.Code = code
+        If result.Scope <> SCOPE_SELECTION And Not result.Truncated And _
+                Len(code) > 0 And Len(result.FilePath) > 0 Then
+            result.PreReadPath = ProjectSourcePath(host, result.FilePath)
+        End If
+        result.SystemPrompt = BuildSystemPrompt(result, modeInstruction, isToolAllowMode)
+        Set Build = result
+    End Function
+
+    ' Compact project-level settings summary read from Settings inside the
+    ' project's virtual filesystem (buildType, Option Explicit, references).
+    Private Function BuildProjectMeta(ByVal host As Host) As String
+        On Error GoTo Unavailable
+        If host Is Nothing Then Exit Function
+        If host.CurrentProject Is Nothing Then Exit Function
+        Dim meta As String = ""
+        Dim projName As String = host.CurrentProject.Name
+        If Len(projName) > 0 Then meta = "Project: " & projName
+        Dim rootFolder As Folder
+        Set rootFolder = host.CurrentProject.RootFolder
+        If rootFolder Is Nothing Then
+            BuildProjectMeta = meta
+            Exit Function
+        End If
+        Dim rootPath As String = VirtualPath(rootFolder.Path)
+        If Len(rootPath) = 0 Then
+            BuildProjectMeta = meta
+            Exit Function
+        End If
+        Dim item As FileSystemItem
+        Set item = host.FileSystem.ResolvePath("twinbasic:" & rootPath & "/Settings")
+        If item Is Nothing Then
+            BuildProjectMeta = meta
+            Exit Function
+        End If
+        If Not (TypeOf item Is File) Then
+            BuildProjectMeta = meta
+            Exit Function
+        End If
+        Dim settingsFile As File = item
+        Dim root As JsonValue = mJson.Parse(settingsFile.Text)
+        If root Is Nothing Then
+            BuildProjectMeta = meta
+            Exit Function
+        End If
+        Dim buildType As String = mJson.AtText(root, "project.buildType")
+        If Len(buildType) > 0 Then
+            If Len(meta) > 0 Then meta = meta & " | "
+            meta = meta & "BuildType: " & buildType
+        End If
+        Dim optExp As JsonValue = mJson.At(root, "project.optionExplicit")
+        If Not optExp Is Nothing Then
+            If optExp.Kind = "bool" Then
+                If Len(meta) > 0 Then meta = meta & " | "
+                meta = meta & "OptionExplicit: " & IIf(optExp.Flag, "True", "False")
+            End If
+        End If
+        Dim refs As JsonValue = mJson.At(root, "project.references")
+        If Not refs Is Nothing Then
+            If refs.Kind = "array" Then
+                Dim refList As String = ""
+                Dim refCount As Long = 0
+                Dim refItem As JsonValue
+                For Each refItem In refs.Items
+                    Dim refName As String = mJson.AtText(refItem, "name")
+                    If Len(refName) > 0 Then
+                        refCount = refCount + 1
+                        If refCount > 16 Then
+                            refList = refList & ", ..."
+                            Exit For
+                        End If
+                        If Len(refList) > 0 Then refList = refList & ", "
+                        refList = refList & refName
+                    End If
+                Next
+                If Len(refList) > 0 Then
+                    If Len(meta) > 0 Then meta = meta & " | "
+                    meta = meta & "References: " & refList
+                End If
+            End If
+        End If
+        BuildProjectMeta = meta
+        Exit Function
+    Unavailable:
+    End Function
+
+    ' The instructions that go with the code.
+    Private Function BuildSystemPrompt(ByVal context As AiContext, _
+                                       Optional ByVal modeInstruction As String = "", _
+                                       Optional ByVal isToolAllowMode As Boolean = False) As String
+        Dim prompt As String = "You are helping with twinBASIC code, a modern BASIC "
+        prompt = prompt & "language in the tradition of VB6 and VBA, but NOT VB6 itself. "
+        prompt = prompt & "twinBASIC source files end in .twin and contain twinBASIC "
+        prompt = prompt & "syntax: a class is written ""Class Form1 ... End Class"", a "
+        prompt = prompt & "module ""Module X ... End Module"". VB6 file-header syntax such "
+        prompt = prompt & "as ""Attribute VB_Name"" or ""Begin VB.Form"" does NOT exist in a "
+        prompt = prompt & ".twin file and must never be produced. The forms designer data "
+        prompt = prompt & "lives in a separate .tbform file, not in the .twin source."
+        prompt = prompt & vbLf & vbLf & "Work as a twinBASIC specialist inside the twinBASIC IDE. "
+        prompt = prompt & "Make the smallest change that solves the request; preserve existing "
+        prompt = prompt & "attributes, public APIs, indentation, line endings, and unrelated code. "
+        prompt = prompt & "Reuse controls and declarations that actually exist; never invent a "
+        prompt = prompt & "control or project API that the provided source does not prove. "
+        prompt = prompt & "VB And/Or do not short-circuit: test Nothing separately before reading "
+        prompt = prompt & "an object's members. Cast Byte operands to Long before bit arithmetic "
+        prompt = prompt & "or multiplication. Parameters without ByVal/ByRef default to ByRef. "
+        prompt = prompt & "For Win32 APIs targeting 32/64-bit, use Declare PtrSafe, LongPtr, and StrPtr/VarPtr. "
+        prompt = prompt & "AscW returns signed 16-bit integers (-32768..32767): normalize negative values with (+ 65536) before unsigned comparisons. "
+        prompt = prompt & "Classes and modules are file-level, never nested. "
+        prompt = prompt & "When each loop iteration needs a distinct reference object, use "
+        prompt = prompt & "'Dim x As T: Set x = New T' rather than relying on 'Dim x As New T'. "
+        prompt = prompt & "Do not use VB.NET, C#, JavaScript, or generic VB6 syntax unless the "
+        prompt = prompt & "current project proves that exact construct is supported. If syntax "
+        prompt = prompt & "or an IDE API is uncertain, inspect existing project code and state the "
+        prompt = prompt & "uncertainty instead of guessing."
+        prompt = prompt & vbLf & vbLf & "Answer in the language the user wrote in. "
+        If isToolAllowMode Then
+            prompt = prompt & "Apply requested code or form changes directly with the provided tools and keep the final chat summary short (include code snippets in chat only for pure questions or explanations)."
+        Else
+            prompt = prompt & "Give code in twinBASIC, ready to paste, without a markdown code "
+            prompt = prompt & "fence unless the user asks for one. Keep the answer short: "
+            prompt = prompt & "the answer is going into an editor, not into a document."
+        End If
+        If Len(context.ProjectMeta) > 0 Then
+            prompt = prompt & vbLf & vbLf & context.ProjectMeta
+        End If
+        If Len(context.FileName) > 0 Then
+            prompt = prompt & vbLf & vbLf & "Active file: " & context.FileName & "."
+        End If
+        If context.Scope = SCOPE_SELECTION Then
+            prompt = prompt & " Only the selected part of it is given."
+        End If
+        If Len(context.ProjectFiles) > 0 Then
+            prompt = prompt & " Project source/form paths are listed after the code."
+        End If
+        If isToolAllowMode And Len(context.PreReadPath) > 0 Then
+            prompt = prompt & vbLf & "Active source (" & context.PreReadPath & ") is already attached in full and pre-authorized for direct replace_text/insert_text/delete_text calls without calling read_file first (call read_file only if you need another file or the file changes)."
+        End If
+        If Len(context.Code) = 0 Then
+            prompt = prompt & vbLf & vbLf & "No source code could be read from the editor yet. " & _
+                "This is NOT evidence that the project has no source. Use the offered read_file or read_form tools and the project source paths before asking the user to paste code. Do not claim a tool failed unless its actual result says so."
+        End If
+        If Len(context.ControlCatalog) > 0 Then
+            prompt = prompt & vbLf & vbLf & "The forms designer of this IDE offers these "
+            prompt = prompt & "controls: " & context.ControlCatalog & ". "
+            prompt = prompt & "Use them instead of WinForms or VB6 names that do not exist "
+            prompt = prompt & "here. add_form_control supports built-in VB/Common Controls "
+            prompt = prompt & "and non-form Windows controls present in the project toolbox; "
+            prompt = prompt & "if an optional package control is not enabled in References, say so clearly."
+        End If
+        If Len(modeInstruction) > 0 Then
+            prompt = prompt & vbLf & vbLf & modeInstruction
+        End If
+        BuildSystemPrompt = prompt
+    End Function
+
+    ' The project's source files, one per line, with their paths relative to
+    ' the project root (e.g. "Sources/Module1.twin"). Folders are walked
+    ' recursively; the magic Packages folder is skipped so referenced
+    ' packages' sources do not swamp the list.
+    Private Function ListProjectFiles(ByVal host As Host) As String
+        Dim result As String
+        On Error GoTo Failed
+        If host.CurrentProject Is Nothing Then Exit Function
+        Dim root As Folder = host.CurrentProject.RootFolder
+        If root Is Nothing Then Exit Function
+        Dim fileCount As Long = 0
+        Dim truncated As Boolean = False
+        AddFolderFiles root, "", result, fileCount, truncated
+        If truncated Then result = result & vbLf & "- ... (more project files omitted)"
+        ListProjectFiles = result
+        Exit Function
+    Failed:
+        ListProjectFiles = result
+    End Function
+
+    Private Sub AddFolderFiles(ByVal folder As Folder, ByVal prefix As String, ByRef result As String, _
+                               ByRef fileCount As Long, ByRef truncated As Boolean)
+        On Error Resume Next
+        If truncated Then Exit Sub
+        Dim item As FileSystemItem
+        Dim subFolder As Folder
+        Dim file As File
+        Dim childPrefix As String
+        Dim line As String
+        For Each item In folder
+            If truncated Then Exit For
+            If TypeOf item Is Folder Then
+                Set subFolder = item
+                If Not subFolder.IsPackagesFolder Then
+                    childPrefix = prefix
+                    If Len(childPrefix) > 0 Then childPrefix = childPrefix & "/"
+                    childPrefix = childPrefix & subFolder.Name
+                    AddFolderFiles subFolder, childPrefix, result, fileCount, truncated
+                End If
+            ElseIf TypeOf item Is File Then
+                Set file = item
+                If IsListedProjectFile(file.Name) Then
+                    line = prefix
+                    If Len(line) > 0 Then line = line & "/"
+                    line = line & file.Name
+                    If fileCount >= MAX_LISTED_FILES Or Len(result) + Len(line) + 3 > MAX_LISTED_CHARS Then
+                        truncated = True
+                        Exit For
+                    End If
+                    fileCount = fileCount + 1
+                    If Len(result) > 0 Then result = result & vbLf
+                    result = result & "- " & line
+                End If
+            End If
+        Next
+        On Error GoTo 0
+    End Sub
+
+    Public Function ReadProjectSourceText(ByVal host As Host, ByVal sourcePath As String) As String
+        On Error GoTo Unavailable
+        Dim resolved As String = ProjectSourcePath(host, sourcePath)
+        If Len(resolved) = 0 Then Exit Function
+        Dim openEditor As CodeEditor
+        Set openEditor = ExactCodeEditor(host, resolved)
+        If Not openEditor Is Nothing Then
+            ReadProjectSourceText = openEditor.Text
+            Exit Function
+        End If
+        Dim item As FileSystemItem
+        Set item = host.FileSystem.ResolvePath("twinbasic:" & resolved)
+        If item Is Nothing Then Exit Function
+        If TypeOf item Is File Then
+            Dim f As File = item
+            ReadProjectSourceText = f.Text
+        End If
+        Exit Function
+    Unavailable:
+    End Function
+
+    Public Function ListWritableSourcePaths(ByVal host As Host) As Collection
+        Dim result As New Collection
+        On Error GoTo Failed
+        If host Is Nothing Then GoTo Done
+        If host.CurrentProject Is Nothing Then GoTo Done
+        Dim rootFolder As Folder = host.CurrentProject.RootFolder
+        If rootFolder Is Nothing Then GoTo Done
+        CollectWritableSources host, rootFolder, "", result
+    Done:
+        Set ListWritableSourcePaths = result
+        Exit Function
+    Failed:
+        Set ListWritableSourcePaths = result
+    End Function
+
+    Private Sub CollectWritableSources(ByVal host As Host, ByVal folder As Folder, _
+                                       ByVal prefix As String, ByVal paths As Collection)
+        On Error Resume Next
+        Dim item As FileSystemItem
+        Dim subFolder As Folder
+        Dim file As File
+        Dim childPrefix As String
+        Dim relPath As String
+        Dim resolved As String
+        For Each item In folder
+            If TypeOf item Is Folder Then
+                Set subFolder = item
+                If Not subFolder.IsPackagesFolder Then
+                    childPrefix = prefix
+                    If Len(childPrefix) > 0 Then childPrefix = childPrefix & "/"
+                    childPrefix = childPrefix & subFolder.Name
+                    CollectWritableSources host, subFolder, childPrefix, paths
+                End If
+            ElseIf TypeOf item Is File Then
+                Set file = item
+                If IsListedProjectFile(file.Name) Then
+                    relPath = prefix
+                    If Len(relPath) > 0 Then relPath = relPath & "/"
+                    relPath = relPath & file.Name
+                    resolved = ProjectSourcePath(host, relPath)
+                    If Len(resolved) > 0 Then paths.Add resolved
+                End If
+            End If
+        Next
+        On Error GoTo 0
+    End Sub
+
+    ' Files included in the compact project layout list.
+    Private Function IsListedProjectFile(ByVal name As String) As Boolean
+        Dim lower As String = LCase$(name)
+        IsListedProjectFile = (Right$(lower, 5) = ".twin") Or (Right$(lower, 7) = ".tbform") Or _
+            (Right$(lower, 4) = ".bas") Or (Right$(lower, 4) = ".cls")
+    End Function
+
+    ' The name of a file, without its path.
+    Private Function FileNameOf(ByVal path As String) As String
+        Dim slash As Long = InStrRev(path, "/")
+        If slash > 0 Then
+            FileNameOf = Mid$(path, slash + 1)
+        Else
+            FileNameOf = path
+        End If
+    End Function
+
+    ' The automatic default is not written back into the optional setting.
+    Public Function LimitChars(ByVal sourceCharLimit As Long) As Long
+        If sourceCharLimit <= 0 Then
+            LimitChars = DEFAULT_SOURCE_CHAR_LIMIT
+        Else
+            LimitChars = sourceCharLimit
+        End If
+        If LimitChars < 1000 Then LimitChars = 1000
+    End Function
+
+End Module

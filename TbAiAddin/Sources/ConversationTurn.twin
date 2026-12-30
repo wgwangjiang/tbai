@@ -1,0 +1,26 @@
+' One recorded turn of a chat. Kept as an object rather than a string so a
+' question that contains any separator text cannot be cut in the wrong place.
+' The question is the complete text the user typed; the answer is the text
+' shown in the chat. The generation binds a turn to the chat it belongs to:
+' a late answer from a cancelled request must not be recorded into a new chat.
+Public Class ConversationTurn
+    Public Question As String
+    Public Answer As String
+    ' Replayed images remain available while this turn is in the bounded history window.
+    Public RetainHistoryImages As Boolean
+    Public AttachmentText As String
+    Public Images As Collection
+    Public Generation As Long
+    Public Seq As Long
+
+    ' A parameterless constructor is required for COM exposure. Callers use
+    ' Init to fill in the turn; twinBASIC does not overload New reliably here.
+    Public Sub New()
+    End Sub
+
+    Public Sub Init(ByVal questionText As String, ByVal generationId As Long, ByVal sequence As Long)
+        Question = questionText
+        Generation = generationId
+        Seq = sequence
+    End Sub
+End Class

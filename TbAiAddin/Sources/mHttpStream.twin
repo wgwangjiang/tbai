@@ -1,0 +1,1482 @@
+' mHttpStream -- non-blocking async HTTP (P2-A) and real-time 4-protocol SSE streaming (P2-B).
+'
+' Executes strictly on the IDE's STA thread via AddinTimer polling (no worker
+' threads running BASIC/COM, which crashed BETA 1044/1045 with ACCESS_VIOLATION).
+' Primary transport spawns Windows' built-in System32 curl.exe with `--config -`
+' over anonymous pipes (config + body piped via stdin: zero secrets in argv, zero
+' temp files on disk). Payloads exceeding MAX_CURL_STDIN_BYTES, missing curl.exe,
+' spawn failures, or non-SSE responses fall back cleanly to non-blocking async
+' WinHttpRequest.5.1 (WaitForResponse(0) + Abort on cancel).
+
+Private Class SseSlot
+    Public Index As Long
+    Public BlockType As String
+    Public Id As String
+    Public AltId As String
+    Public Name As String
+    Public Text As String
+    Public Args As String
+    Public InitialArgs As String
+    Public HasDeltaArgs As Boolean
+    Public Signature As String
+    Public RedactedData As String
+    Public NativeId As Boolean
+    Public ThoughtSignature As String
+End Class
+
+Public Module mHttpStream
+
+    Private Const MAX_CURL_STDIN_BYTES As Long = 524288
+    Private Const MAX_STDERR_BYTES As Long = 16384
+    Private Const MAX_READS_PER_TICK As Long = 16
+    Private Const READ_CHUNK_BYTES As Long = 16384
+    Private Const ERROR_WINHTTP_TIMEOUT As Long = 12002
+
+    Private Const STATE_IDLE As Long = 0
+    Private Const STATE_CURL As Long = 1
+    Private Const STATE_WINHTTP As Long = 2
+    Private Const STATE_BACKOFF As Long = 3
+    Private Const STATE_DONE As Long = 4
+
+    Private Const STARTF_USESTDHANDLES As Long = &H100&
+    Private Const CREATE_NO_WINDOW As Long = &H08000000&
+    Private Const HANDLE_FLAG_INHERIT As Long = &H1&
+    Private Const STILL_ACTIVE As Long = 259
+    Private Const INVALID_FILE_ATTRIBUTES As Long = -1
+    Private Const FILE_ATTRIBUTE_DIRECTORY As Long = &H10&
+
+    Private Type SECURITY_ATTRIBUTES
+        nLength As Long
+        lpSecurityDescriptor As LongPtr
+        bInheritHandle As Long
+    End Type
+
+    Private Type STARTUPINFOW
+        cb As Long
+        lpReserved As LongPtr
+        lpDesktop As LongPtr
+        lpTitle As LongPtr
+        dwX As Long
+        dwY As Long
+        dwXSize As Long
+        dwYSize As Long
+        dwXCountChars As Long
+        dwYCountChars As Long
+        dwFillAttribute As Long
+        dwFlags As Long
+        wShowWindow As Integer
+        cbReserved2 As Integer
+        lpReserved2 As LongPtr
+        hStdInput As LongPtr
+        hStdOutput As LongPtr
+        hStdError As LongPtr
+    End Type
+
+    Private Type PROCESS_INFORMATION
+        hProcess As LongPtr
+        hThread As LongPtr
+        dwProcessId As Long
+        dwThreadId As Long
+    End Type
+
+    Private Declare PtrSafe Function CreatePipe Lib "kernel32" ( _
+        ByRef hReadPipe As LongPtr, ByRef hWritePipe As LongPtr, _
+        ByRef lpPipeAttributes As SECURITY_ATTRIBUTES, ByVal nSize As Long) As Long
+
+    Private Declare PtrSafe Function SetHandleInformation Lib "kernel32" ( _
+        ByVal hObject As LongPtr, ByVal dwMask As Long, ByVal dwFlags As Long) As Long
+
+    Private Declare PtrSafe Function CreateProcessW Lib "kernel32" ( _
+        ByVal lpApplicationName As LongPtr, ByVal lpCommandLine As LongPtr, _
+        ByVal lpProcessAttributes As LongPtr, ByVal lpThreadAttributes As LongPtr, _
+        ByVal bInheritHandles As Long, ByVal dwCreationFlags As Long, _
+        ByVal lpEnvironment As LongPtr, ByVal lpCurrentDirectory As LongPtr, _
+        ByRef lpStartupInfo As STARTUPINFOW, ByRef lpProcessInformation As PROCESS_INFORMATION) As Long
+
+    Private Declare PtrSafe Function PeekNamedPipe Lib "kernel32" ( _
+        ByVal hNamedPipe As LongPtr, ByVal lpBuffer As LongPtr, ByVal nBufferSize As Long, _
+        ByRef lpBytesRead As Long, ByRef lpTotalBytesAvail As Long, _
+        ByRef lpBytesLeftThisMessage As Long) As Long
+
+    Private Declare PtrSafe Function ReadFile Lib "kernel32" ( _
+        ByVal hFile As LongPtr, ByRef lpBuffer As Byte, ByVal nNumberOfBytesToRead As Long, _
+        ByRef lpNumberOfBytesRead As Long, ByVal lpOverlapped As LongPtr) As Long
+
+    Private Declare PtrSafe Function WriteFile Lib "kernel32" ( _
+        ByVal hFile As LongPtr, ByRef lpBuffer As Byte, ByVal nNumberOfBytesToWrite As Long, _
+        ByRef lpNumberOfBytesWritten As Long, ByVal lpOverlapped As LongPtr) As Long
+
+    Private Declare PtrSafe Function GetExitCodeProcess Lib "kernel32" ( _
+        ByVal hProcess As LongPtr, ByRef lpExitCode As Long) As Long
+
+    Private Declare PtrSafe Function TerminateProcess Lib "kernel32" ( _
+        ByVal hProcess As LongPtr, ByVal uExitCode As Long) As Long
+
+    Private Declare PtrSafe Function CloseHandle Lib "kernel32" ( _
+        ByVal hObject As LongPtr) As Long
+
+    Private Declare PtrSafe Function GetTickCount64 Lib "kernel32" () As LongLong
+
+    Private Declare PtrSafe Function GetSystemDirectoryW Lib "kernel32" ( _
+        ByVal lpBuffer As LongPtr, ByVal uSize As Long) As Long
+
+    Private Declare PtrSafe Function GetFileAttributesW Lib "kernel32" ( _
+        ByVal lpFileName As LongPtr) As Long
+
+    Private mState As Long
+    Private mEndpoint As AiEndpoint
+    Private mMessages As Collection
+    Private mSystemPrompt As String
+    Private mToolsJson As String
+    Private mCachingEnabled As Boolean
+    Private mCachingRetried As Boolean
+    Private mMaxAttempts As Long
+    Private mAttempt As Long
+    Private mBackoffDelayMs As Long
+    Private mBackoffUntilTick As LongLong
+    Private mRequestStartedTick As LongLong
+    Private mAttemptStartedTick As LongLong
+    Private mTimeoutSeconds As Long
+    Private mPhaseNote As String
+    Private mFinalResult As AiResult
+    Private mEmittedTools As String
+
+    Private mProcHandle As LongPtr
+    Private mThreadHandle As LongPtr
+    Private mStdoutRead As LongPtr
+    Private mStderrRead As LongPtr
+    Private mWinHttp As Object
+
+    Private mUtf8Carry() As Byte
+    Private mUtf8CarryLen As Long
+    Private mStderrBuf() As Byte
+    Private mStderrLen As Long
+    Private mHeadersDone As Boolean
+    Private mHeaderBuf As String
+    Private mHttpStatus As Long
+    Private mContentType As String
+    Private mIsSse As Boolean
+    Private mBodyFormatDecided As Boolean
+    Private mPlainBody As String
+    Private mSseLineBuf As String
+    Private mSseEventName As String
+    Private mSseDataBuf As String
+    Private mSseSawAnyEvent As Boolean
+    Private mStreamAnswer As String
+    Private mStreamThinking As String
+    Private mFinishReason As String
+    Private mStreamErrorText As String
+    Private mResponsesFinalJson As String
+    Private mSlots As Collection
+
+    Public Property Get IsActive() As Boolean
+        IsActive = (mState = STATE_CURL Or mState = STATE_WINHTTP Or mState = STATE_BACKOFF)
+    End Property
+
+    Public Function TakeResult() As AiResult
+        Set TakeResult = mFinalResult
+        Set mFinalResult = Nothing
+        If mState = STATE_DONE Then mState = STATE_IDLE
+    End Function
+
+    Public Function StartAsync(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                               ByVal systemPrompt As String, _
+                               Optional ByVal toolsJson As String = "") As Boolean
+        If IsActive Or endpoint Is Nothing Then Exit Function
+        CancelAsync
+        Set mEndpoint = endpoint.Clone()
+        Set mMessages = messages
+        mSystemPrompt = systemPrompt
+        mToolsJson = toolsJson
+        mCachingEnabled = True
+        mCachingRetried = False
+        mMaxAttempts = 1
+        If mEndpoint.MaxRetries > 0 Then mMaxAttempts = mEndpoint.MaxRetries + 1
+        If mMaxAttempts < 2 Then mMaxAttempts = 2
+        If mMaxAttempts > 8 Then mMaxAttempts = 8
+        mAttempt = 1
+        mBackoffDelayMs = 2000
+        mBackoffUntilTick = 0
+        mTimeoutSeconds = 30
+        If mEndpoint.TimeoutMs > 0 Then mTimeoutSeconds = mEndpoint.TimeoutMs \ 1000
+        If mTimeoutSeconds < 1 Then mTimeoutSeconds = 1
+        mRequestStartedTick = GetTickCount64()
+        mPhaseNote = ""
+        Set mFinalResult = Nothing
+        StartAsync = True
+        LaunchAttempt
+    End Function
+
+    Public Function PollAsync(ByRef streamAnswer As String, ByRef streamThinking As String, _
+                              ByRef elapsedSec As Long, ByRef phaseNote As String) As Boolean
+        If mState = STATE_IDLE Then
+            PollAsync = True
+            Exit Function
+        End If
+        elapsedSec = CLng((GetTickCount64() - mRequestStartedTick) \ 1000)
+        If elapsedSec < 0 Then elapsedSec = 0
+        Select Case mState
+            Case STATE_DONE
+                streamAnswer = mStreamAnswer
+                streamThinking = mStreamThinking
+                phaseNote = mPhaseNote
+                PollAsync = True
+            Case STATE_BACKOFF
+                streamAnswer = mStreamAnswer
+                streamThinking = mStreamThinking
+                phaseNote = mPhaseNote
+                If GetTickCount64() >= mBackoffUntilTick Then
+                    mPhaseNote = ""
+                    mAttempt = mAttempt + 1
+                    LaunchAttempt
+                    PollAsync = (mState = STATE_DONE)
+                End If
+            Case STATE_CURL
+                PollCurlAttempt
+                streamAnswer = mStreamAnswer
+                streamThinking = mStreamThinking
+                phaseNote = mPhaseNote
+                PollAsync = (mState = STATE_DONE)
+            Case STATE_WINHTTP
+                PollWinHttpAttempt
+                streamAnswer = mStreamAnswer
+                streamThinking = mStreamThinking
+                phaseNote = mPhaseNote
+                PollAsync = (mState = STATE_DONE)
+        End Select
+    End Function
+
+    Public Sub CancelAsync()
+        TerminateCurlHandles
+        AbortWinHttp
+        ResetAttemptBuffers
+        mState = STATE_IDLE
+        mPhaseNote = ""
+        Set mFinalResult = Nothing
+        Set mEndpoint = Nothing
+        Set mMessages = Nothing
+        mSystemPrompt = ""
+        mToolsJson = ""
+    End Sub
+
+    Private Sub ResetAttemptBuffers()
+        mUtf8CarryLen = 0
+        Erase mUtf8Carry
+        mStderrLen = 0
+        Erase mStderrBuf
+        mHeadersDone = False
+        mHeaderBuf = ""
+        mHttpStatus = 0
+        mContentType = ""
+        mIsSse = False
+        mBodyFormatDecided = False
+        mPlainBody = ""
+        mSseLineBuf = ""
+        mSseEventName = ""
+        mSseDataBuf = ""
+        mSseSawAnyEvent = False
+        mStreamAnswer = ""
+        mStreamThinking = ""
+        mFinishReason = ""
+        mStreamErrorText = ""
+        mResponsesFinalJson = ""
+        Set mSlots = New Collection
+        mEmittedTools = ""
+        mAiClient.SetTransportDiagnostics 0, "", mTimeoutSeconds
+    End Sub
+
+    Private Function NewBaseResult() As AiResult
+        Dim res As New AiResult
+        If Not mEndpoint Is Nothing Then res.Protocol = mEndpoint.Protocol
+        res.FinishKind = "unknown"
+        res.RequestAttempted = False
+        If Len(mEmittedTools) > 0 Then mAiClient.CaptureRequestTools res, mEmittedTools
+        Set NewBaseResult = res
+    End Function
+
+    Private Sub LaunchAttempt()
+        TerminateCurlHandles
+        AbortWinHttp
+        ResetAttemptBuffers
+        mAttemptStartedTick = GetTickCount64()
+        mPhaseNote = ""
+
+        On Error GoTo PrepFailed
+        Dim curlPath As String = CurlExecutablePath()
+        If Len(curlPath) > 0 Then
+            Dim streamBody As String = mAiClient.BuildBody(mEndpoint, mMessages, mSystemPrompt, _
+                mToolsJson, mEmittedTools, mCachingEnabled, True)
+            Dim configText As String = BuildCurlConfig(mEndpoint, streamBody, mTimeoutSeconds)
+            Dim configBytes() As Byte = mAiClient.Utf8BytesOf(configText)
+            Dim configLen As Long = ArrayByteCount(configBytes)
+            If configLen > 0 And configLen <= MAX_CURL_STDIN_BYTES Then
+                If SpawnCurlProcess(curlPath, configBytes, configLen) Then
+                    mState = STATE_CURL
+                    Exit Sub
+                End If
+                ResetAttemptBuffers
+            End If
+        End If
+
+        Dim syncBody As String = mAiClient.BuildBody(mEndpoint, mMessages, mSystemPrompt, _
+            mToolsJson, mEmittedTools, mCachingEnabled, False)
+        On Error GoTo WinHttpLaunchFailed
+        LaunchWinHttpAsync syncBody
+        mState = STATE_WINHTTP
+        Exit Sub
+
+    PrepFailed:
+        Dim prepErr As String = Err.Description
+        Dim prepResult As AiResult = NewBaseResult()
+        prepResult.RequestAttempted = False
+        mAiClient.PopulateExceptionResult prepResult, prepErr, mEndpoint
+        Set mFinalResult = prepResult
+        mState = STATE_DONE
+        Exit Sub
+
+    WinHttpLaunchFailed:
+        Dim winErrNum As Long = Err.Number
+        Dim winErrText As String = Err.Description
+        AbortWinHttp
+        mAiClient.SetTransportDiagnostics winErrNum, "open", mTimeoutSeconds
+        Dim launchMsg As String = mAiClient.TransportFailure(mEndpoint, "open", winErrNum, winErrText)
+        CompleteWithFailure 0, launchMsg
+    End Sub
+
+    Private Function CurlExecutablePath() As String
+        Dim buf As String = String$(260, vbNullChar)
+        Dim sysLen As Long = GetSystemDirectoryW(StrPtr(buf), 260)
+        If sysLen <= 0 Or sysLen >= 250 Then Exit Function
+        Dim candidate As String = Left$(buf, sysLen)
+        If Right$(candidate, 1) <> "\" Then candidate = candidate & "\"
+        candidate = candidate & "curl.exe"
+        Dim attrs As Long = GetFileAttributesW(StrPtr(candidate))
+        If attrs = INVALID_FILE_ATTRIBUTES Then Exit Function
+        If (attrs And FILE_ATTRIBUTE_DIRECTORY) <> 0 Then Exit Function
+        CurlExecutablePath = candidate
+    End Function
+
+    Public Function BuildCurlConfig(ByVal endpoint As AiEndpoint, ByVal body As String, _
+                                    ByVal timeoutSeconds As Long) As String
+        Dim connectTimeout As Long = timeoutSeconds
+        If connectTimeout > 20 Then connectTimeout = 20
+        If connectTimeout < 1 Then connectTimeout = 1
+        Dim cleanBody As String = Replace$(Replace$(body, vbCr, " "), vbLf, " ")
+        Dim cfg As String
+        cfg = "silent" & vbLf
+        cfg = cfg & "show-error" & vbLf
+        cfg = cfg & "no-buffer" & vbLf
+        cfg = cfg & "include" & vbLf
+        cfg = cfg & "connect-timeout = " & CStr(connectTimeout) & vbLf
+        cfg = cfg & "max-time = " & CStr(timeoutSeconds) & vbLf
+        cfg = cfg & "request = ""POST""" & vbLf
+        cfg = cfg & "url = " & CurlConfigQuote(endpoint.StreamRequestUrl()) & vbLf
+        cfg = cfg & "header = ""Content-Type: application/json; charset=utf-8""" & vbLf
+        cfg = cfg & "header = ""Accept: text/event-stream, application/json""" & vbLf
+        cfg = cfg & "header = ""Expect:""" & vbLf
+        Select Case LCase$(endpoint.Protocol)
+            Case "anthropic", "claude"
+                cfg = cfg & "header = ""anthropic-version: 2023-06-01""" & vbLf
+                If Len(endpoint.ApiKey) > 0 Then
+                    cfg = cfg & "header = " & CurlConfigQuote("x-api-key: " & endpoint.ApiKey) & vbLf
+                End If
+            Case "gemini"
+                ' Gemini key is in StreamRequestUrl query string.
+            Case Else
+                If Len(endpoint.ApiKey) > 0 Then
+                    cfg = cfg & "header = " & CurlConfigQuote("Authorization: Bearer " & endpoint.ApiKey) & vbLf
+                End If
+        End Select
+        cfg = cfg & "data-raw = " & CurlConfigQuote(cleanBody) & vbLf
+        BuildCurlConfig = cfg
+    End Function
+
+    Private Function CurlConfigQuote(ByVal value As String) As String
+        Dim s As String = Replace$(value, vbCr, "")
+        s = Replace$(s, vbLf, "")
+        s = Replace$(s, "\", "\\")
+        s = Replace$(s, """", "\""")
+        CurlConfigQuote = """" & s & """"
+    End Function
+
+    Private Function SpawnCurlProcess(ByVal curlPath As String, ByRef configBytes() As Byte, _
+                                      ByVal configLen As Long) As Boolean
+        Dim sa As SECURITY_ATTRIBUTES
+        sa.nLength = LenB(sa)
+        sa.lpSecurityDescriptor = 0
+        sa.bInheritHandle = 1
+
+        Dim hStdinRead As LongPtr
+        Dim hStdinWrite As LongPtr
+        Dim hStdoutRead As LongPtr
+        Dim hStdoutWrite As LongPtr
+        Dim hStderrRead As LongPtr
+        Dim hStderrWrite As LongPtr
+
+        On Error GoTo SpawnFailed
+        If CreatePipe(hStdinRead, hStdinWrite, sa, configLen + 8192) = 0 Then GoTo SpawnFailed
+        If CreatePipe(hStdoutRead, hStdoutWrite, sa, 65536) = 0 Then GoTo SpawnFailed
+        If CreatePipe(hStderrRead, hStderrWrite, sa, MAX_STDERR_BYTES + 4096) = 0 Then GoTo SpawnFailed
+
+        If SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0) = 0 Then GoTo SpawnFailed
+        If SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0) = 0 Then GoTo SpawnFailed
+        If SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0) = 0 Then GoTo SpawnFailed
+
+        Dim si As STARTUPINFOW
+        si.cb = LenB(si)
+        si.dwFlags = STARTF_USESTDHANDLES
+        si.hStdInput = hStdinRead
+        si.hStdOutput = hStdoutWrite
+        si.hStdError = hStderrWrite
+
+        Dim pi As PROCESS_INFORMATION
+        Dim cmdLine As String = """" & curlPath & """ --config -" & vbNullChar
+        If CreateProcessW(0, StrPtr(cmdLine), 0, 0, 1, CREATE_NO_WINDOW, 0, 0, si, pi) = 0 Then
+            GoTo SpawnFailed
+        End If
+
+        CloseSafeHandle hStdinRead
+        CloseSafeHandle hStdoutWrite
+        CloseSafeHandle hStderrWrite
+
+        Dim offset As Long = 0
+        Do While offset < configLen
+            Dim remaining As Long = configLen - offset
+            Dim written As Long = 0
+            If WriteFile(hStdinWrite, configBytes(offset), remaining, written, 0) = 0 Then Exit Do
+            If written <= 0 Then Exit Do
+            offset = offset + written
+        Loop
+        CloseSafeHandle hStdinWrite
+
+        If offset < configLen Then
+            TerminateProcess pi.hProcess, 1
+            CloseSafeHandle pi.hThread
+            CloseSafeHandle pi.hProcess
+            CloseSafeHandle hStdoutRead
+            CloseSafeHandle hStderrRead
+            Exit Function
+        End If
+
+        mProcHandle = pi.hProcess
+        mThreadHandle = pi.hThread
+        mStdoutRead = hStdoutRead
+        mStderrRead = hStderrRead
+        SpawnCurlProcess = True
+        Exit Function
+
+    SpawnFailed:
+        CloseSafeHandle hStdinRead
+        CloseSafeHandle hStdinWrite
+        CloseSafeHandle hStdoutRead
+        CloseSafeHandle hStdoutWrite
+        CloseSafeHandle hStderrRead
+        CloseSafeHandle hStderrWrite
+    End Function
+
+    Private Sub LaunchWinHttpAsync(ByVal body As String)
+        Dim payload() As Byte = mAiClient.Utf8BytesOf(body)
+        Dim req As Object = CreateObject("WinHttp.WinHttpRequest.5.1")
+        Dim timeoutMs As Long = mTimeoutSeconds * 1000
+        req.SetTimeouts timeoutMs, timeoutMs, timeoutMs, timeoutMs
+        req.Open "POST", mEndpoint.RequestUrl(), True
+        req.SetRequestHeader "Content-Type", "application/json; charset=utf-8"
+        req.SetRequestHeader "Accept", "application/json"
+        Select Case LCase$(mEndpoint.Protocol)
+            Case "anthropic", "claude"
+                req.SetRequestHeader "anthropic-version", "2023-06-01"
+                If Len(mEndpoint.ApiKey) > 0 Then req.SetRequestHeader "x-api-key", mEndpoint.ApiKey
+            Case "gemini"
+            Case Else
+                If Len(mEndpoint.ApiKey) > 0 Then req.SetRequestHeader "Authorization", "Bearer " & mEndpoint.ApiKey
+        End Select
+        req.Send payload
+        Set mWinHttp = req
+    End Sub
+
+    Private Sub PollCurlAttempt()
+        DrainStdoutPipe MAX_READS_PER_TICK
+        DrainStderrPipe MAX_READS_PER_TICK
+
+        Dim exitCode As Long = STILL_ACTIVE
+        If mProcHandle <> 0 Then
+            If GetExitCodeProcess(mProcHandle, exitCode) = 0 Then exitCode = 1
+        Else
+            exitCode = 1
+        End If
+
+        If exitCode = STILL_ACTIVE Then
+            Dim attemptElapsedMs As LongLong = GetTickCount64() - mAttemptStartedTick
+            Dim softCapMs As LongLong = CLngLng(mTimeoutSeconds + 15) * 1000
+            If attemptElapsedMs > softCapMs Then
+                TerminateCurlHandles
+                mAiClient.SetTransportDiagnostics ERROR_WINHTTP_TIMEOUT, "read response", mTimeoutSeconds
+                CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, "read response", ERROR_WINHTTP_TIMEOUT, "curl stream timed out")
+            End If
+            Exit Sub
+        End If
+
+        DrainStdoutPipe 256
+        DrainStderrPipe 256
+        FlushUtf8Carry
+        FlushStreamAtEof
+        TerminateCurlHandles
+        HandleCurlCompleted exitCode
+    End Sub
+
+    Private Sub PollWinHttpAttempt()
+        If mWinHttp Is Nothing Then
+            mAiClient.SetTransportDiagnostics 1, "status", mTimeoutSeconds
+            CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, "status", 1, "missing async request")
+            Exit Sub
+        End If
+        Dim stage As String = "status"
+        On Error GoTo WinHttpFailed
+        Dim ready As Boolean = CBool(mWinHttp.WaitForResponse(0))
+        If Not ready Then
+            Dim attemptElapsedMs As LongLong = GetTickCount64() - mAttemptStartedTick
+            If attemptElapsedMs > CLngLng(mTimeoutSeconds + 15) * 1000 Then
+                AbortWinHttp
+                mAiClient.SetTransportDiagnostics ERROR_WINHTTP_TIMEOUT, "status", mTimeoutSeconds
+                CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, "status", ERROR_WINHTTP_TIMEOUT, "async request timed out")
+            End If
+            Exit Sub
+        End If
+        Dim status As Long = CLng(mWinHttp.Status)
+        stage = "read response"
+        Dim raw() As Byte = mWinHttp.ResponseBody
+        stage = "decode response"
+        Dim response As String = mAiClient.Utf8DecodeBytes(raw)
+        Set mWinHttp = Nothing
+        HandleNonStreamResponse status, response
+        Exit Sub
+
+    WinHttpFailed:
+        Dim errNum As Long = Err.Number
+        Dim errDesc As String = Err.Description
+        AbortWinHttp
+        mAiClient.SetTransportDiagnostics errNum, stage, mTimeoutSeconds
+        CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, stage, errNum, errDesc)
+    End Sub
+
+    Private Sub DrainStdoutPipe(ByVal maxReads As Long)
+        If mStdoutRead = 0 Then Exit Sub
+        Dim reads As Long
+        Dim buf() As Byte
+        ReDim buf(0 To READ_CHUNK_BYTES - 1)
+        For reads = 1 To maxReads
+            Dim avail As Long = 0
+            Dim dummyRead As Long = 0
+            Dim dummyLeft As Long = 0
+            If PeekNamedPipe(mStdoutRead, 0, 0, dummyRead, avail, dummyLeft) = 0 Then Exit For
+            If avail <= 0 Then Exit For
+            Dim toRead As Long = avail
+            If toRead > READ_CHUNK_BYTES Then toRead = READ_CHUNK_BYTES
+            Dim gotBytes As Long = 0
+            If ReadFile(mStdoutRead, buf(0), toRead, gotBytes, 0) = 0 Then Exit For
+            If gotBytes <= 0 Then Exit For
+            Dim textChunk As String = DecodeUtf8Streaming(buf, gotBytes)
+            If Len(textChunk) > 0 Then ProcessStdoutText textChunk
+        Next
+    End Sub
+
+    Private Sub DrainStderrPipe(ByVal maxReads As Long)
+        If mStderrRead = 0 Then Exit Sub
+        Dim reads As Long
+        Dim buf() As Byte
+        ReDim buf(0 To 4095)
+        For reads = 1 To maxReads
+            Dim avail As Long = 0
+            Dim dummyRead As Long = 0
+            Dim dummyLeft As Long = 0
+            If PeekNamedPipe(mStderrRead, 0, 0, dummyRead, avail, dummyLeft) = 0 Then Exit For
+            If avail <= 0 Then Exit For
+            Dim toRead As Long = avail
+            If toRead > 4096 Then toRead = 4096
+            Dim gotBytes As Long = 0
+            If ReadFile(mStderrRead, buf(0), toRead, gotBytes, 0) = 0 Then Exit For
+            If gotBytes <= 0 Then Exit For
+            AppendStderrBytes buf, gotBytes
+        Next
+    End Sub
+
+    Private Sub AppendStderrBytes(ByRef buf() As Byte, ByVal count As Long)
+        If count <= 0 Or mStderrLen >= MAX_STDERR_BYTES Then Exit Sub
+        Dim take As Long = count
+        If mStderrLen + take > MAX_STDERR_BYTES Then take = MAX_STDERR_BYTES - mStderrLen
+        If take <= 0 Then Exit Sub
+        ReDim Preserve mStderrBuf(0 To mStderrLen + take - 1)
+        Dim i As Long
+        For i = 0 To take - 1
+            mStderrBuf(mStderrLen + i) = buf(i)
+        Next
+        mStderrLen = mStderrLen + take
+    End Sub
+
+    Private Function DecodeUtf8Streaming(ByRef chunk() As Byte, ByVal chunkLen As Long) As String
+        If chunkLen <= 0 Then Exit Function
+        Dim total As Long = mUtf8CarryLen + chunkLen
+        Dim combined() As Byte
+        ReDim combined(0 To total - 1)
+        Dim i As Long
+        For i = 0 To mUtf8CarryLen - 1
+            combined(i) = mUtf8Carry(i)
+        Next
+        For i = 0 To chunkLen - 1
+            combined(mUtf8CarryLen + i) = chunk(i)
+        Next
+        mUtf8CarryLen = 0
+        Erase mUtf8Carry
+
+        Dim p As Long = 0
+        Dim b0 As Long
+        Dim b1 As Long
+        Dim b2 As Long
+        Dim b3 As Long
+        Dim cp As Long
+        Dim supp As Long
+        Dim out As String = ""
+        Do While p < total
+            b0 = CLng(combined(p))
+            If b0 < 128 Then
+                cp = b0
+                p = p + 1
+            ElseIf b0 < 194 Then
+                cp = 63
+                p = p + 1
+            ElseIf b0 < 224 Then
+                If p + 1 < total Then
+                    b1 = CLng(combined(p + 1))
+                    If (b1 And &HC0&) = &H80& Then
+                        cp = (b0 And 31) * 64 + (b1 And 63)
+                        p = p + 2
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    SaveUtf8Carry combined, p, total - p
+                    Exit Do
+                End If
+            ElseIf b0 < 240 Then
+                If p + 2 < total Then
+                    b1 = CLng(combined(p + 1))
+                    b2 = CLng(combined(p + 2))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& Then
+                        cp = (b0 And 15) * 4096 + (b1 And 63) * 64 + (b2 And 63)
+                        If cp < &H800& Then cp = 63
+                        p = p + 3
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    SaveUtf8Carry combined, p, total - p
+                    Exit Do
+                End If
+            ElseIf b0 < 245 Then
+                If p + 3 < total Then
+                    b1 = CLng(combined(p + 1))
+                    b2 = CLng(combined(p + 2))
+                    b3 = CLng(combined(p + 3))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& And (b3 And &HC0&) = &H80& Then
+                        cp = (b0 And 7) * 262144 + (b1 And 63) * 4096 + (b2 And 63) * 64 + (b3 And 63)
+                        If cp < &H10000& Or cp > &H10FFFF& Then cp = 63
+                        p = p + 4
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    SaveUtf8Carry combined, p, total - p
+                    Exit Do
+                End If
+            Else
+                cp = 63
+                p = p + 1
+            End If
+            If cp > 0 And cp <= 65535 Then
+                If cp >= &HD800& And cp <= &HDFFF& Then
+                    out = out & "?"
+                Else
+                    out = out & mAiClient.Utf16UnitChar(cp)
+                End If
+            ElseIf cp >= &H10000& And cp <= &H10FFFF& Then
+                supp = cp - &H10000&
+                out = out & mAiClient.Utf16UnitChar(&HD800& + (supp \ 1024)) & mAiClient.Utf16UnitChar(&HDC00& + (supp And 1023))
+            ElseIf cp > &H10FFFF& Then
+                out = out & "?"
+            End If
+        Loop
+        DecodeUtf8Streaming = out
+    End Function
+
+    Private Sub SaveUtf8Carry(ByRef buf() As Byte, ByVal startPos As Long, ByVal count As Long)
+        If count <= 0 Or count > 3 Then Exit Sub
+        ReDim mUtf8Carry(0 To count - 1)
+        Dim i As Long
+        For i = 0 To count - 1
+            mUtf8Carry(i) = buf(startPos + i)
+        Next
+        mUtf8CarryLen = count
+    End Sub
+
+    Private Sub FlushUtf8Carry()
+        If mUtf8CarryLen <= 0 Then Exit Sub
+        Dim filler As String = String$(mUtf8CarryLen, "?")
+        mUtf8CarryLen = 0
+        Erase mUtf8Carry
+        ProcessStdoutText filler
+    End Sub
+
+    Private Sub ProcessStdoutText(ByVal chunk As String)
+        If mHeadersDone Then
+            ProcessBodyText chunk
+            Exit Sub
+        End If
+        mHeaderBuf = mHeaderBuf & chunk
+        Do While Not mHeadersDone
+            Dim sepPos As Long = InStr(mHeaderBuf, vbCrLf & vbCrLf)
+            Dim sepLen As Long = 4
+            Dim lfPos As Long = InStr(mHeaderBuf, vbLf & vbLf)
+            If lfPos > 0 And (sepPos = 0 Or lfPos < sepPos) Then
+                sepPos = lfPos
+                sepLen = 2
+            End If
+            If sepPos = 0 Then Exit Sub
+            Dim block As String = Left$(mHeaderBuf, sepPos - 1)
+            mHeaderBuf = Mid$(mHeaderBuf, sepPos + sepLen)
+            Dim statusLine As String = ""
+            Dim parsedStatus As Long = ParseHeaderStatusLine(block, statusLine)
+            Dim isProxyConnect As Boolean = (parsedStatus = 200 And InStr(LCase$(statusLine), "connection established") > 0)
+            If (parsedStatus >= 100 And parsedStatus < 200) Or isProxyConnect Then
+                ' Intermediate proxy CONNECT / 100-Continue header block: skip it.
+            Else
+                mHttpStatus = parsedStatus
+                mContentType = ParseHeaderValue(block, "content-type")
+                mIsSse = (mHttpStatus >= 200 And mHttpStatus < 300 And InStr(LCase$(mContentType), "text/event-stream") > 0)
+                mHeadersDone = True
+                If Len(mHeaderBuf) > 0 Then
+                    Dim rest As String = mHeaderBuf
+                    mHeaderBuf = ""
+                    ProcessBodyText rest
+                End If
+                Exit Do
+            End If
+        Loop
+    End Sub
+
+    Private Function ParseHeaderStatusLine(ByVal block As String, ByRef firstLineOut As String) As Long
+        Dim normalized As String = Replace$(block, vbCrLf, vbLf)
+        Dim firstNl As Long = InStr(normalized, vbLf)
+        If firstNl > 0 Then
+            firstLineOut = Trim$(Left$(normalized, firstNl - 1))
+        Else
+            firstLineOut = Trim$(normalized)
+        End If
+        If UCase$(Left$(firstLineOut, 5)) <> "HTTP/" Then Exit Function
+        Dim sp As Long = InStr(firstLineOut, " ")
+        If sp = 0 Then Exit Function
+        ParseHeaderStatusLine = CLng(Val(Trim$(Mid$(firstLineOut, sp + 1))))
+    End Function
+
+    Private Function ParseHeaderValue(ByVal block As String, ByVal wantedName As String) As String
+        Dim target As String = LCase$(wantedName) & ":"
+        Dim lines() As String = Split(Replace$(block, vbCrLf, vbLf), vbLf)
+        Dim i As Long
+        For i = LBound(lines) To UBound(lines)
+            Dim line As String = lines(i)
+            If LCase$(Left$(line, Len(target))) = target Then
+                ParseHeaderValue = Trim$(Mid$(line, Len(target) + 1))
+                Exit Function
+            End If
+        Next
+    End Function
+
+    Private Sub ProcessBodyText(ByVal chunk As String)
+        If Len(chunk) = 0 Then Exit Sub
+        If mHttpStatus < 200 Or mHttpStatus >= 300 Then
+            mPlainBody = mPlainBody & chunk
+            Exit Sub
+        End If
+        If Not mBodyFormatDecided Then
+            If mIsSse Then
+                mBodyFormatDecided = True
+                ProcessSseChunk chunk
+            Else
+                mPlainBody = mPlainBody & chunk
+                Dim trimmed As String = LTrim$(mPlainBody)
+                If Len(trimmed) >= 6 Then
+                    If Left$(trimmed, 5) = "data:" Or Left$(trimmed, 6) = "event:" Then
+                        mIsSse = True
+                        mBodyFormatDecided = True
+                        Dim buffered As String = mPlainBody
+                        mPlainBody = ""
+                        ProcessSseChunk buffered
+                    ElseIf Left$(trimmed, 1) = "{" Or Left$(trimmed, 1) = "[" Then
+                        mBodyFormatDecided = True
+                    End If
+                End If
+            End If
+        ElseIf mIsSse Then
+            ProcessSseChunk chunk
+        Else
+            mPlainBody = mPlainBody & chunk
+        End If
+    End Sub
+
+    Private Sub ProcessSseChunk(ByVal chunk As String)
+        mSseLineBuf = mSseLineBuf & Replace$(Replace$(chunk, vbCrLf, vbLf), vbCr, vbLf)
+        Do
+            Dim nl As Long = InStr(mSseLineBuf, vbLf)
+            If nl = 0 Then Exit Do
+            Dim line As String = Left$(mSseLineBuf, nl - 1)
+            mSseLineBuf = Mid$(mSseLineBuf, nl + 1)
+            ProcessSseLine line
+        Loop
+    End Sub
+
+    Private Sub ProcessSseLine(ByVal line As String)
+        If Len(line) = 0 Then
+            FlushSseEvent
+            Exit Sub
+        End If
+        If Left$(line, 1) = ":" Then Exit Sub
+        If Left$(line, 6) = "event:" Then
+            mSseEventName = Trim$(Mid$(line, 7))
+        ElseIf Left$(line, 5) = "data:" Then
+            Dim payload As String = Mid$(line, 6)
+            If Left$(payload, 1) = " " Then payload = Mid$(payload, 2)
+            If Len(mSseDataBuf) > 0 Then
+                mSseDataBuf = mSseDataBuf & vbLf & payload
+            Else
+                mSseDataBuf = payload
+            End If
+        End If
+    End Sub
+
+    Private Sub FlushStreamAtEof()
+        If Not mHeadersDone Then Exit Sub
+        If Not mBodyFormatDecided And Len(mPlainBody) > 0 Then
+            Dim trimmed As String = LTrim$(mPlainBody)
+            If Left$(trimmed, 5) = "data:" Or Left$(trimmed, 6) = "event:" Then
+                mIsSse = True
+                mBodyFormatDecided = True
+                Dim buffered As String = mPlainBody
+                mPlainBody = ""
+                ProcessSseChunk buffered
+            End If
+        End If
+        If mIsSse Then
+            If Len(mSseLineBuf) > 0 Then
+                Dim leftover As String = mSseLineBuf
+                mSseLineBuf = ""
+                ProcessSseLine leftover
+            End If
+            FlushSseEvent
+        End If
+    End Sub
+
+    Private Sub FlushSseEvent()
+        If Len(mSseDataBuf) = 0 Then
+            mSseEventName = ""
+            Exit Sub
+        End If
+        Dim evName As String = mSseEventName
+        Dim evData As String = mSseDataBuf
+        mSseEventName = ""
+        mSseDataBuf = ""
+        If Trim$(evData) = "[DONE]" Then
+            mSseSawAnyEvent = True
+            Exit Sub
+        End If
+        Dim root As JsonValue = mJson.Parse(evData)
+        If root Is Nothing Then Exit Sub
+        mSseSawAnyEvent = True
+        Dim proto As String = "openai"
+        If Not mEndpoint Is Nothing Then
+            proto = LCase$(mEndpoint.Protocol)
+            If Len(proto) = 0 Then proto = "openai"
+        End If
+        Select Case proto
+            Case "anthropic", "claude"
+                HandleAnthropicSse root, evName
+            Case "gemini"
+                HandleGeminiSse root
+            Case "openai-responses"
+                HandleResponsesSse root, evName
+            Case Else
+                HandleOpenAiSse root
+        End Select
+    End Sub
+
+    Private Sub HandleOpenAiSse(ByVal root As JsonValue)
+        Dim errText As String = mJson.AtAnyText(root, "error.message")
+        If Len(errText) > 0 Then
+            mStreamErrorText = errText
+            Exit Sub
+        End If
+        Dim fin As String = mJson.AtText(root, "choices[0].finish_reason")
+        If Len(fin) > 0 Then mFinishReason = fin
+
+        Dim delta As JsonValue = mJson.At(root, "choices[0].delta")
+        If delta Is Nothing Then
+            ' Some OpenAI-compatible gateways put full message on choices[0].message even in SSE.
+            Dim msgNode As JsonValue = mJson.At(root, "choices[0].message")
+            If Not msgNode Is Nothing Then
+                mStreamAnswer = mStreamAnswer & mJson.AtText(msgNode, "content")
+                mStreamThinking = mStreamThinking & FirstNonEmpty3( _
+                    mJson.AtText(msgNode, "reasoning_content"), _
+                    mJson.AtText(msgNode, "reasoning"), _
+                    mJson.AtText(msgNode, "thinking"))
+            End If
+            Exit Sub
+        End If
+        Dim contentChunk As String = mJson.AtText(delta, "content")
+        If Len(contentChunk) > 0 Then mStreamAnswer = mStreamAnswer & contentChunk
+        Dim reasonChunk As String = FirstNonEmpty3( _
+            mJson.AtText(delta, "reasoning_content"), _
+            mJson.AtText(delta, "reasoning"), _
+            mJson.AtText(delta, "thinking"))
+        If Len(reasonChunk) > 0 Then mStreamThinking = mStreamThinking & reasonChunk
+
+        Dim calls As JsonValue = mJson.At(delta, "tool_calls")
+        If Not calls Is Nothing Then
+            If calls.Kind = "array" Then
+                Dim item As JsonValue
+                For Each item In calls.Items
+                    Dim idx As Long = JsonIntOr(item, "index", mSlots.Count)
+                    Dim slot As SseSlot = GetOrCreateSlot("tool", idx)
+                    Dim tcId As String = mJson.AtText(item, "id")
+                    If Len(tcId) > 0 Then slot.Id = tcId
+                    Dim tcName As String = mJson.AtText(item, "function.name")
+                    If Len(tcName) > 0 Then slot.Name = slot.Name & tcName
+                    Dim tcArgs As String = mJson.AtText(item, "function.arguments")
+                    If Len(tcArgs) > 0 Then
+                        slot.Args = slot.Args & tcArgs
+                        slot.HasDeltaArgs = True
+                    End If
+                Next
+            End If
+        End If
+    End Sub
+
+    Private Sub HandleResponsesSse(ByVal root As JsonValue, ByVal evName As String)
+        Dim evType As String = mJson.AtText(root, "type")
+        If Len(evType) = 0 Then evType = evName
+        Select Case evType
+            Case "error", "response.failed"
+                Dim errText As String = mJson.AtAnyText(root, "error.message")
+                If Len(errText) = 0 Then errText = mJson.AtAnyText(root, "message")
+                If Len(errText) = 0 Then errText = mJson.AtAnyText(root, "response.error.message")
+                If Len(errText) > 0 Then mStreamErrorText = errText
+            Case "response.output_text.delta"
+                mStreamAnswer = mStreamAnswer & mJson.AtText(root, "delta")
+            Case "response.reasoning_summary_text.delta"
+                mStreamThinking = mStreamThinking & mJson.AtText(root, "delta")
+            Case "response.output_item.added"
+                Dim itemNode As JsonValue = mJson.At(root, "item")
+                If Not itemNode Is Nothing Then
+                    If mJson.AtText(itemNode, "type") = "function_call" Then
+                        Dim outIdx As Long = JsonIntOr(root, "output_index", mSlots.Count)
+                        Dim fcSlot As SseSlot = GetOrCreateSlot("tool", outIdx)
+                        fcSlot.Id = mJson.AtText(itemNode, "call_id")
+                        fcSlot.AltId = mJson.AtText(itemNode, "id")
+                        fcSlot.Name = mJson.AtText(itemNode, "name")
+                        Dim initArgs As String = mJson.AtText(itemNode, "arguments")
+                        If Len(initArgs) > 0 Then fcSlot.InitialArgs = initArgs
+                    End If
+                End If
+            Case "response.function_call_arguments.delta"
+                Dim argIdx As Long = JsonIntOr(root, "output_index", -1)
+                Dim argSlot As SseSlot = Nothing
+                If argIdx >= 0 Then
+                    Set argSlot = GetOrCreateSlot("tool", argIdx)
+                Else
+                    Set argSlot = FindSlotByAltId(mJson.AtText(root, "item_id"))
+                End If
+                If Not argSlot Is Nothing Then
+                    argSlot.Args = argSlot.Args & mJson.AtText(root, "delta")
+                    argSlot.HasDeltaArgs = True
+                End If
+            Case "response.function_call_arguments.done"
+                Dim doneIdx As Long = JsonIntOr(root, "output_index", -1)
+                Dim doneSlot As SseSlot = Nothing
+                If doneIdx >= 0 Then
+                    Set doneSlot = GetOrCreateSlot("tool", doneIdx)
+                Else
+                    Set doneSlot = FindSlotByAltId(mJson.AtText(root, "item_id"))
+                End If
+                If Not doneSlot Is Nothing Then
+                    Dim fullArgs As String = mJson.AtText(root, "arguments")
+                    If Len(fullArgs) > 0 Then
+                        doneSlot.Args = fullArgs
+                        doneSlot.HasDeltaArgs = True
+                    End If
+                End If
+            Case "response.output_item.done"
+                Dim doneItem As JsonValue = mJson.At(root, "item")
+                If Not doneItem Is Nothing Then
+                    If mJson.AtText(doneItem, "type") = "function_call" Then
+                        Dim itemIdx As Long = JsonIntOr(root, "output_index", -1)
+                        Dim itemSlot As SseSlot = Nothing
+                        If itemIdx >= 0 Then
+                            Set itemSlot = GetOrCreateSlot("tool", itemIdx)
+                        Else
+                            Set itemSlot = FindSlotByAltId(mJson.AtText(doneItem, "id"))
+                        End If
+                        If Not itemSlot Is Nothing Then
+                            Dim cid As String = mJson.AtText(doneItem, "call_id")
+                            If Len(cid) > 0 Then itemSlot.Id = cid
+                            Dim cname As String = mJson.AtText(doneItem, "name")
+                            If Len(cname) > 0 Then itemSlot.Name = cname
+                            Dim cargs As String = mJson.AtText(doneItem, "arguments")
+                            If Len(cargs) > 0 Then
+                                itemSlot.Args = cargs
+                                itemSlot.HasDeltaArgs = True
+                            End If
+                        End If
+                    End If
+                End If
+            Case "response.completed", "response.incomplete"
+                Dim respObj As JsonValue = mJson.At(root, "response")
+                If Not respObj Is Nothing Then
+                    mResponsesFinalJson = mAiClient.JsonToText(respObj)
+                    Dim st As String = mJson.AtText(respObj, "status")
+                    If Len(st) > 0 Then mFinishReason = st
+                End If
+        End Select
+    End Sub
+
+    Private Sub HandleAnthropicSse(ByVal root As JsonValue, ByVal evName As String)
+        Dim evType As String = mJson.AtText(root, "type")
+        If Len(evType) = 0 Then evType = evName
+        Select Case evType
+            Case "error"
+                Dim errText As String = mJson.AtAnyText(root, "error.message")
+                If Len(errText) = 0 Then errText = mJson.AtAnyText(root, "message")
+                If Len(errText) > 0 Then mStreamErrorText = errText
+            Case "content_block_start"
+                Dim blkIdx As Long = JsonIntOr(root, "index", mSlots.Count)
+                Dim cb As JsonValue = mJson.At(root, "content_block")
+                If Not cb Is Nothing Then
+                    Dim blkType As String = mJson.AtText(cb, "type")
+                    Dim slot As SseSlot = GetOrCreateSlot(blkType, blkIdx)
+                    Select Case blkType
+                        Case "thinking"
+                            Dim t0 As String = mJson.AtText(cb, "thinking")
+                            If Len(t0) > 0 Then
+                                slot.Text = slot.Text & t0
+                                mStreamThinking = mStreamThinking & t0
+                            End If
+                            Dim sig0 As String = mJson.AtText(cb, "signature")
+                            If Len(sig0) > 0 Then slot.Signature = slot.Signature & sig0
+                        Case "redacted_thinking"
+                            slot.RedactedData = mJson.AtText(cb, "data")
+                        Case "text"
+                            Dim x0 As String = mJson.AtText(cb, "text")
+                            If Len(x0) > 0 Then
+                                slot.Text = slot.Text & x0
+                                mStreamAnswer = mStreamAnswer & x0
+                            End If
+                        Case "tool_use"
+                            slot.Id = mJson.AtText(cb, "id")
+                            slot.Name = mJson.AtText(cb, "name")
+                            Dim inp As JsonValue = mJson.At(cb, "input")
+                            If Not inp Is Nothing And inp.Kind <> "null" Then
+                                slot.InitialArgs = mAiClient.JsonToText(inp)
+                            End If
+                    End Select
+                End If
+            Case "content_block_delta"
+                Dim dIdx As Long = JsonIntOr(root, "index", -1)
+                Dim delta As JsonValue = mJson.At(root, "delta")
+                If Not delta Is Nothing Then
+                    Dim dType As String = mJson.AtText(delta, "type")
+                    Dim dSlot As SseSlot = FindSlotByIndex(dIdx)
+                    Select Case dType
+                        Case "thinking_delta"
+                            Dim tChunk As String = mJson.AtText(delta, "thinking")
+                            If Len(tChunk) > 0 Then
+                                mStreamThinking = mStreamThinking & tChunk
+                                If Not dSlot Is Nothing Then dSlot.Text = dSlot.Text & tChunk
+                            End If
+                        Case "signature_delta"
+                            If Not dSlot Is Nothing Then
+                                dSlot.Signature = dSlot.Signature & mJson.AtText(delta, "signature")
+                            End If
+                        Case "text_delta"
+                            Dim xChunk As String = mJson.AtText(delta, "text")
+                            If Len(xChunk) > 0 Then
+                                mStreamAnswer = mStreamAnswer & xChunk
+                                If Not dSlot Is Nothing Then dSlot.Text = dSlot.Text & xChunk
+                            End If
+                        Case "input_json_delta"
+                            If Not dSlot Is Nothing Then
+                                dSlot.Args = dSlot.Args & mJson.AtText(delta, "partial_json")
+                                dSlot.HasDeltaArgs = True
+                            End If
+                    End Select
+                End If
+            Case "message_delta"
+                Dim sr As String = mJson.AtText(root, "delta.stop_reason")
+                If Len(sr) > 0 Then mFinishReason = sr
+        End Select
+    End Sub
+
+    Private Sub HandleGeminiSse(ByVal root As JsonValue)
+        Dim errText As String = mJson.AtAnyText(root, "error.message")
+        If Len(errText) > 0 Then
+            mStreamErrorText = errText
+            Exit Sub
+        End If
+        Dim fin As String = mJson.AtText(root, "candidates[0].finishReason")
+        If Len(fin) > 0 Then mFinishReason = fin
+
+        Dim parts As JsonValue = mJson.At(root, "candidates[0].content.parts")
+        If parts Is Nothing Then Exit Sub
+        If parts.Kind <> "array" Then Exit Sub
+        Dim part As JsonValue
+        For Each part In parts.Items
+            Dim fc As JsonValue = mJson.At(part, "functionCall")
+            If Not fc Is Nothing Then
+                Dim slotIdx As Long = mSlots.Count
+                Dim slot As SseSlot = GetOrCreateSlot("tool", slotIdx)
+                slot.Name = mJson.AtText(part, "functionCall.name")
+                slot.Id = mJson.AtText(part, "functionCall.id")
+                slot.NativeId = (Len(slot.Id) > 0)
+                If Len(slot.Id) = 0 Then slot.Id = "call_" & CStr(slotIdx + 1) & "_" & slot.Name
+                slot.ThoughtSignature = mJson.AtText(part, "thoughtSignature")
+                If Len(slot.ThoughtSignature) = 0 Then slot.ThoughtSignature = mJson.AtText(part, "thought_signature")
+                If Len(slot.ThoughtSignature) = 0 Then slot.ThoughtSignature = mJson.AtText(part, "functionCall.thoughtSignature")
+                Dim argsNode As JsonValue = mJson.At(part, "functionCall.args")
+                If argsNode Is Nothing Or argsNode.Kind = "null" Then
+                    slot.Args = "{}"
+                Else
+                    slot.Args = mAiClient.JsonToText(argsNode)
+                End If
+                slot.HasDeltaArgs = True
+            Else
+                Dim thoughtFlag As JsonValue = mJson.At(part, "thought")
+                Dim isThought As Boolean = False
+                If Not thoughtFlag Is Nothing Then
+                    If thoughtFlag.Kind = "bool" Then isThought = thoughtFlag.Flag
+                End If
+                Dim pText As String = mJson.AtText(part, "text")
+                If Len(pText) > 0 Then
+                    If isThought Then
+                        mStreamThinking = mStreamThinking & pText
+                    Else
+                        mStreamAnswer = mStreamAnswer & pText
+                    End If
+                End If
+            End If
+        Next
+    End Sub
+
+    Private Function FindSlotByIndex(ByVal idx As Long) As SseSlot
+        If idx < 0 Then Exit Function
+        Dim slot As SseSlot
+        For Each slot In mSlots
+            If slot.Index = idx Then
+                Set FindSlotByIndex = slot
+                Exit Function
+            End If
+        Next
+    End Function
+
+    Private Function FindSlotByAltId(ByVal altId As String) As SseSlot
+        If Len(altId) = 0 Then Exit Function
+        Dim slot As SseSlot
+        For Each slot In mSlots
+            If slot.AltId = altId Or slot.Id = altId Then
+                Set FindSlotByAltId = slot
+                Exit Function
+            End If
+        Next
+    End Function
+
+    Private Function GetOrCreateSlot(ByVal blockType As String, ByVal idx As Long) As SseSlot
+        Dim existing As SseSlot = FindSlotByIndex(idx)
+        If Not existing Is Nothing Then
+            If Len(existing.BlockType) = 0 Then existing.BlockType = blockType
+            Set GetOrCreateSlot = existing
+            Exit Function
+        End If
+        Dim created As New SseSlot
+        created.Index = idx
+        created.BlockType = blockType
+        mSlots.Add created
+        Set GetOrCreateSlot = created
+    End Function
+
+    Private Function JsonIntOr(ByVal root As JsonValue, ByVal path As String, ByVal fallback As Long) As Long
+        Dim node As JsonValue = mJson.At(root, path)
+        If node Is Nothing Then
+            JsonIntOr = fallback
+        ElseIf node.Kind = "number" Then
+            JsonIntOr = CLng(node.Num)
+        Else
+            JsonIntOr = fallback
+        End If
+    End Function
+
+    Private Function FirstNonEmpty3(ByVal a As String, ByVal b As String, ByVal c As String) As String
+        If Len(a) > 0 Then
+            FirstNonEmpty3 = a
+        ElseIf Len(b) > 0 Then
+            FirstNonEmpty3 = b
+        Else
+            FirstNonEmpty3 = c
+        End If
+    End Function
+
+    Private Sub HandleCurlCompleted(ByVal exitCode As Long)
+        Dim stderrText As String = ""
+        If mStderrLen > 0 Then
+            ReDim Preserve mStderrBuf(0 To mStderrLen - 1)
+            stderrText = mAiClient.Utf8DecodeBytes(mStderrBuf)
+        End If
+
+        If Not mHeadersDone Or mHttpStatus <= 0 Then
+            Dim mappedErr As Long = exitCode
+            Dim stage As String = "send"
+            If exitCode = 28 Then
+                mappedErr = ERROR_WINHTTP_TIMEOUT
+                stage = "status"
+            End If
+            mAiClient.SetTransportDiagnostics mappedErr, stage, mTimeoutSeconds
+            CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, stage, mappedErr, stderrText)
+            Exit Sub
+        End If
+
+        If mHttpStatus < 200 Or mHttpStatus >= 300 Then
+            HandleNonStreamResponse mHttpStatus, mPlainBody
+            Exit Sub
+        End If
+
+        If Not mIsSse Then
+            If exitCode <> 0 And Len(Trim$(mPlainBody)) = 0 Then
+                Dim plainErr As Long = exitCode
+                If exitCode = 28 Then plainErr = ERROR_WINHTTP_TIMEOUT
+                mAiClient.SetTransportDiagnostics plainErr, "read response", mTimeoutSeconds
+                CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, "read response", plainErr, stderrText)
+                Exit Sub
+            End If
+            HandleNonStreamResponse mHttpStatus, mPlainBody
+            Exit Sub
+        End If
+
+        If (exitCode = 28 And Len(mFinishReason) = 0 And Len(mResponsesFinalJson) = 0) Or _
+           (exitCode <> 0 And Len(mStreamAnswer) = 0 And Len(mStreamThinking) = 0 And _
+           mSlots.Count = 0 And Len(mStreamErrorText) = 0 And Len(mResponsesFinalJson) = 0) Then
+            Dim sseErr As Long = exitCode
+            If exitCode = 28 Then sseErr = ERROR_WINHTTP_TIMEOUT
+            mAiClient.SetTransportDiagnostics sseErr, "read response", mTimeoutSeconds
+            CompleteWithFailure 0, mAiClient.TransportFailure(mEndpoint, "read response", sseErr, stderrText)
+            Exit Sub
+        End If
+
+        FinalizeSseResult
+    End Sub
+
+    Private Sub HandleNonStreamResponse(ByVal status As Long, ByVal response As String)
+        If Not mCachingRetried Then
+            Dim proto As String = ""
+            If Not mEndpoint Is Nothing Then proto = mEndpoint.Protocol
+            If mAiClient.IsAnthropicCacheControlRejection(proto, status, response) Then
+                mCachingEnabled = False
+                mCachingRetried = True
+                LaunchAttempt
+                Exit Sub
+            End If
+        End If
+
+        If (status = 429 Or (status >= 500 And status <= 599)) And mAttempt < mMaxAttempts Then
+            mBackoffUntilTick = GetTickCount64() + CLngLng(mBackoffDelayMs)
+            mPhaseNote = "上游返回 HTTP " & CStr(status) & "，" & CStr(mBackoffDelayMs \ 1000) & " 秒后第 " & _
+                CStr(mAttempt + 1) & "/" & CStr(mMaxAttempts) & " 次重试…"
+            If mBackoffDelayMs < 16000 Then mBackoffDelayMs = mBackoffDelayMs * 2
+            mState = STATE_BACKOFF
+            Exit Sub
+        End If
+
+        Dim res As AiResult = NewBaseResult()
+        res.RequestAttempted = True
+        res.HttpStatus = status
+        If status >= 200 And status < 300 Then
+            On Error GoTo ParseFailed
+            mAiClient.ParseAnswer response, res, mEndpoint
+        Else
+            Set res.Failure = mAiClient.DescribeFailure(status, response, mEndpoint)
+            res.ErrorText = mAiClient.DescribeError(status, response, mEndpoint)
+            res.Body = mAiClient.RedactEndpointSecrets(response, mEndpoint)
+        End If
+        Set mFinalResult = res
+        mState = STATE_DONE
+        Exit Sub
+
+    ParseFailed:
+        mAiClient.PopulateExceptionResult res, Err.Description, mEndpoint
+        Set mFinalResult = res
+        mState = STATE_DONE
+    End Sub
+
+    Private Sub FinalizeSseResult()
+        Dim res As AiResult = NewBaseResult()
+        res.RequestAttempted = True
+        res.HttpStatus = mHttpStatus
+        Dim proto As String = LCase$(res.Protocol)
+        If Len(proto) = 0 Then proto = "openai"
+
+        If Len(mStreamErrorText) > 0 Then
+            Dim redactedErr As String = mAiClient.RedactEndpointSecrets(mStreamErrorText, mEndpoint)
+            res.Ok = False
+            res.ErrorText = redactedErr
+            res.Body = redactedErr
+            Dim bodyError As New AiFailure
+            bodyError.Own = redactedErr
+            bodyError.Upstream = redactedErr
+            bodyError.Status = 200
+            bodyError.RequestFailed = False
+            Set res.Failure = bodyError
+            Set mFinalResult = res
+            mState = STATE_DONE
+            Exit Sub
+        End If
+
+        On Error GoTo FinalizeFailed
+        If proto = "openai-responses" And Len(mResponsesFinalJson) > 0 Then
+            mAiClient.ParseAnswer mResponsesFinalJson, res, mEndpoint
+            Set mFinalResult = res
+            mState = STATE_DONE
+            Exit Sub
+        End If
+
+        mAiClient.ApplyFinishReason mFinishReason, res
+
+        Dim ordered As Collection = SortSlotsByIndex(mSlots)
+        If proto = "anthropic" Or proto = "claude" Then
+            Dim thinkingBlocksItems As String = ""
+            Dim tSlot As SseSlot
+            For Each tSlot In ordered
+                If tSlot.BlockType = "thinking" Then
+                    If Len(thinkingBlocksItems) > 0 Then thinkingBlocksItems = thinkingBlocksItems & ", "
+                    thinkingBlocksItems = thinkingBlocksItems & "{" & mJson.Field("type", "thinking") & ", " & _
+                        mJson.Field("thinking", tSlot.Text) & ", " & mJson.Field("signature", tSlot.Signature) & "}"
+                ElseIf tSlot.BlockType = "redacted_thinking" Then
+                    If Len(thinkingBlocksItems) > 0 Then thinkingBlocksItems = thinkingBlocksItems & ", "
+                    thinkingBlocksItems = thinkingBlocksItems & "{" & mJson.Field("type", "redacted_thinking") & ", " & _
+                        mJson.Field("data", tSlot.RedactedData) & "}"
+                End If
+            Next
+            If Len(thinkingBlocksItems) > 0 Then
+                res.NativeThinkingBlocksJson = "[" & thinkingBlocksItems & "]"
+            End If
+        End If
+
+        Dim toolCalls As New Collection
+        Dim sSlot As SseSlot
+        For Each sSlot In ordered
+            If sSlot.BlockType = "tool" Or sSlot.BlockType = "tool_use" Then
+                Dim tc As AiToolCall
+                Set tc = New AiToolCall
+                tc.Name = sSlot.Name
+                tc.Id = sSlot.Id
+                tc.NativeId = sSlot.NativeId
+                tc.ThoughtSignature = sSlot.ThoughtSignature
+                If sSlot.HasDeltaArgs Then
+                    tc.Arguments = sSlot.Args
+                Else
+                    tc.Arguments = sSlot.InitialArgs
+                End If
+                If Len(Trim$(tc.Arguments)) = 0 Then tc.Arguments = "{}"
+                toolCalls.Add tc
+            End If
+        Next
+
+        mAiClient.FinalizeParsedAnswer res, mStreamAnswer, mStreamThinking, toolCalls, "", mEndpoint
+        Set mFinalResult = res
+        mState = STATE_DONE
+        Exit Sub
+
+    FinalizeFailed:
+        mAiClient.PopulateExceptionResult res, Err.Description, mEndpoint
+        Set mFinalResult = res
+        mState = STATE_DONE
+    End Sub
+
+    Private Function SortSlotsByIndex(ByVal slots As Collection) As Collection
+        Dim result As New Collection
+        If slots Is Nothing Then
+            Set SortSlotsByIndex = result
+            Exit Function
+        End If
+        Dim slot As SseSlot
+        For Each slot In slots
+            Dim inserted As Boolean = False
+            Dim i As Long
+            For i = 1 To result.Count
+                Dim existing As SseSlot = result(i)
+                If slot.Index < existing.Index Then
+                    result.Add slot, , i
+                    inserted = True
+                    Exit For
+                End If
+            Next
+            If Not inserted Then result.Add slot
+        Next
+        Set SortSlotsByIndex = result
+    End Function
+
+    Private Sub CompleteWithFailure(ByVal httpStatus As Long, ByVal responseText As String)
+        Dim res As AiResult = NewBaseResult()
+        res.RequestAttempted = True
+        res.HttpStatus = httpStatus
+        Set res.Failure = mAiClient.DescribeFailure(httpStatus, responseText, mEndpoint)
+        res.ErrorText = mAiClient.DescribeError(httpStatus, responseText, mEndpoint)
+        res.Body = mAiClient.RedactEndpointSecrets(responseText, mEndpoint)
+        Set mFinalResult = res
+        mState = STATE_DONE
+    End Sub
+
+    Private Function ArrayByteCount(ByRef data() As Byte) As Long
+        On Error Resume Next
+        Dim lb As Long = LBound(data)
+        Dim ub As Long = UBound(data)
+        If Err.Number <> 0 Then Exit Function
+        On Error GoTo 0
+        If ub >= lb Then ArrayByteCount = ub - lb + 1
+    End Function
+
+    Private Sub TerminateCurlHandles()
+        If mProcHandle <> 0 Then
+            Dim exitCode As Long = 0
+            If GetExitCodeProcess(mProcHandle, exitCode) <> 0 Then
+                If exitCode = STILL_ACTIVE Then TerminateProcess mProcHandle, 1
+            End If
+        End If
+        CloseSafeHandle mStdoutRead
+        CloseSafeHandle mStderrRead
+        CloseSafeHandle mThreadHandle
+        CloseSafeHandle mProcHandle
+    End Sub
+
+    Private Sub AbortWinHttp()
+        If mWinHttp Is Nothing Then Exit Sub
+        On Error Resume Next
+        mWinHttp.Abort
+        On Error GoTo 0
+        Set mWinHttp = Nothing
+    End Sub
+
+    Private Sub CloseSafeHandle(ByRef handle As LongPtr)
+        If handle <> 0 Then
+            On Error Resume Next
+            CloseHandle handle
+            On Error GoTo 0
+            handle = 0
+        End If
+    End Sub
+
+End Module

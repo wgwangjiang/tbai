@@ -1,0 +1,53 @@
+id,area,scenario,oracle,forbidden_side_effect,evidence,applicability
+T01,build,Sync source and Settings into embedded project,Exported source and version match intended inputs,Install stale container,source-diff-and-version,embedded-project-hosts
+T02,build,Sequential dual architecture build,Each native exit and JSON report clean and actual report.built captured,Next build destroys previous artifact before copy,artifact-manifest,dual-architecture
+T03,host,Close and reopen pane,Pane content is usable under stable identity,Reuse invalid object or duplicate listener,dom-and-console,all
+T04,host,Minimal empty event callback,Compare element callback with toolbar and pure page callback,Attribute host crash to business logic without control,native-console,version-sensitive
+T05,ui,Dark and light themes,Computed foreground background and contrast acceptable,Modify user theme files,computed-style,html-ui
+T06,ui,Menus outside click and item error,Menu closes before risky action and does not reopen accidentally,Leave global body menu orphaned,dom-and-events,html-ui
+T07,encoding,Unicode request response and model id,Parsed semantic text and original id exact,Trust ASCII-only green result,wire-json-and-decoded-text,all
+T08,config,Independent endpoints,Multiple objects IDs and values remain independent,Overwrite earlier endpoint when adding new,identity-and-persistence,endpoint-management
+T09,config,Refresh new endpoint before choosing model,Request only requires connection fields and retrieves list,Require model before listing models,wire-and-ui,endpoint-management
+T10,config,Blank optional temperature,UI stays empty after save and restart and wire omits parameter,Send null or hidden stale override,ui-restart-wire,optional-parameters
+T11,config,Explicit temperature zero,Wire contains numeric zero with override enabled,Treat zero as unset,wire-json,optional-parameters
+T12,config,Blank and explicit source char limit,Empty survives restart and attached source exact expected chars,Call it total model token budget,wire-source-segment,context
+T13,tools,Write without successful read,All write tools reject and buffer disk unchanged,Save or compile dirty user project,tool-result-buffer-disk,editing
+T14,tools,Read A switch B then write,B sentinel unchanged and write rejected,Apply A patch to B,editor-identity,editing
+T15,tools,User changes buffer after read,Old patch rejected and user changes retained,Silently replace new user text,version-and-text,editing
+T16,tools,Several calls in one response,Independent call ids arguments and corresponding results,Shared object makes every result the last call,wire-history,editing
+T17,tools,Read write read phases,Only current phase tools exposed and enforced,Model bypasses phase with unsolicited call,wire-and-tool-result,editing
+T18,tools,Repeated same-state call,Bounded explicit stop without repeating side effect,Infinite read loop or duplicate write,count-and-state,agent-loop
+T19,tools,Identical replace and empty insertion,No setter document-version save compile or undo change,Save unrelated dirty work,dirty-and-disk,editing
+T20,undo,Wrong path or changed AfterText,Undo rejects without changing source,Blind restore old full text,editor-and-snapshot,undo
+T21,compile,Known errors then valid repair,Real saved source yields fresh nonzero diagnostics then zero,Mock fabricates compiler success,problems-generation-and-packed-source,compile-loop
+T22,compile,Old id version or partial generation,Stale or missing fields cannot produce success,Default unknown count to zero,raw-snapshot,compile-loop
+T23,compile,Other source with spaces and brackets,Exact allowed source opened fixed and saved,Parse first bracket as line coordinate,cross-file-evidence,compile-loop
+T24,limits,Compile and model request boundary,Stop at defined budgets including final unsolicited calls,Start one more side effect,count-and-log,agent-loop
+T25,lifecycle,Enter new request during compile wait,Old flow cancelled and new answer not overwritten,Late old request edits new session,bubble-id-and-request-count,async-session
+T26,lifecycle,Close or switch project,Old timers hooks and queued continuation end,Retain stale project or callbacks,resource-and-request-log,all
+T27,network,Native no-response timeout,Connection held without response until native timeout code,Use cleanup disconnect as timeout proof,wire-native-error,transport
+T28,network,Socket reset,Specific transport failure retained and not called timeout,Report HTTP status zero as server error,native-code-and-socket-count,transport
+T29,network,401 text contains tool and timeout,One effective request with auth failure and no downgrade,Keyword-based fallback or timeout misclassification,wire-count-and-state,transport
+T30,network,429 then success and permanent 401,Exact bounded retry count for retryable statuses only,Unbounded retries or replay local tools,attempt-and-backoff-log,retry
+T31,layout,Resize floating pane then native save restore restart,Actual changed geometry persists through native layout path,Count unhit mouse event as successful resize,hit-target-and-rects,native-layout
+T32,layout,Pin own pane and unpin,Only own close blocked and exact style restored while drag and resize work,Block global close or other panes,native-header-and-click,native-layout-pin
+T33,layout,Real gripper drag and native layout restore,Actual docking and usable body with saved peer geometry,Construct dock DOM and call it real drag,native-events-and-layout,native-layout
+T34,layout,Placeholder and teardown,Unavailable placeholder closable and native exit or project close does not resurrect pane,Revive cached dead UI or keep global close hook,native-pid-and-owner,native-layout-pin
+T35,cleanup,Original config history layout and registry restore,Readback exact bytes or exact values match snapshot,Leave dead mock endpoint or altered user layout,cleanup-manifest,all
+T36,release,Final binary matches final tested source,Generated JS and packed source verified with installed artifact,Publish after untested last code change,integrity-report,all
+T37,form,Read authorization and delayed model result,Exact project source state live identities and one-use token rechecked,Apply after cancel or user change,snapshot-and-call-id,native-form
+T38,form,Create type-specific native control,Native commit packed save reopen identity and geometry verified,Assume positive nativeSize proves exact pixels,state-live-packed,native-form
+T39,form,Frame child subtree and schema parity,Schema validator construction and recursive oracle agree,Advertise internal-only untested child types,schema-and-subtree,native-container
+T40,form,Scalar property edit and partial failure,Correct real node target and unrelated form unchanged with truthful write status,Blind undo or claim no-op from marker filtering,before-after-and-packed,native-property
+T41,cleanup,Interrupted live configuration test,Restricted durable recovery journal verified before modification,Depend only on memory finally or stale lock,private-journal-and-hashes,live-config-tests
+T42,evidence,Mixed-version evidence collection,Each result tagged final artifact historical or static judgment,Sum old passes as final DLL coverage,version-and-artifact-manifest,all
+T43,build,Sync generated JS mirrors before container import,Re-generated twin mirror matches authored JS line for line before build,Ship stale embedded JS bridge after editing .js,mirror-line-diff,embedded-js-hosts
+T44,host,Minimum IDE version check and dynamic toolbox lookup,Version gate accepts minimum+1052 and customControlsArray resolves enabled controls with package hint when missing,Hardcode exact build equality or stale 20-type enum,version-and-toolbox-vm,version-sensitive
+T45,tools,Ambiguous anchor multiplicity and copied line-number hint,FindAnchor rejects >1 match with line list and warns when model copies N: display prefix,Blindly edit first match or inject display line numbers into write base,anchor-count-and-buffer,editing
+T46,network,Non-blocking STA SSE streaming and instant cancel,Incremental four-protocol SSE preserves thinking signatures without blocking UI and aborts subprocess/handle on stop; fallback >=2 retries without leaking keys on CLI,Block main thread with Sleep or expose API key in command line,wire-pipe-and-cancel-state,streaming-transport
+T47,compile,docVersion=0 and partial-file settledFresh isolation,Bridge accepts docVersion=0 and waits >=900ms settled idle when saved/servicesOK/progressHidden/noFSTx while resetting idleKey on new q.id,Timeout at 30s on untouched files or inherit prior request settle timer,compile-bridge-vm,compile-loop
+T48,compile,Transient bridge timeout soft recovery vs fatal stop,Non-fatal timeout runs SaveOnly+ReadLiveDiagnostics recovery <=3 times with diagnostic escalation while SafeMode/readonly/tampering stop at once,Relax security checks or abort batch on single repeat call,recovery-count-and-fatal-guard,agent-loop
+T49,ui,Pure-DOM Markdown render and raw copy preservation,Zero innerHTML builds formatted DOM without breaking VB_Identifiers while copy reads hidden raw node,Inject HTML XSS or lose markdown markers on copy,dom-nodes-and-raw-copy,html-ui
+T50,ui,Dynamic Send/Stop mode toggle on composer draft,Running empty shows red stop; typing text or attaching chip flips immediately to blue send; clearing restores red stop,Send stale draft when clicking Stop or keep red stop while typing,button-style-and-title,html-ui
+T51,agent,Mid-task QueuedUserMessages injection ordering and stream guard,Inserted user message queues outside unfinished tool batches and injects at batch boundary or before text-only stop while old stream skips overwriting new pending bubble,Inject user role inside assistant/tool_result pair (API 400),messages-sequence-and-bubble-id,agent-loop
+T52,config,Unified AppData storage migration and credential protection,INI history and attachments resolve and migrate losslessly under AppData and stored keys stay encrypted with upstream redaction,Leave orphaned attachments or log raw keys in upstream error text,filesystem-and-sanitized-error,persistence

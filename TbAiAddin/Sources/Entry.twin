@@ -1,0 +1,7 @@
+' The entry point the compiler calls when it loads the add-in.
+Module Entry
+    [DllExport]
+    Public Function tbCreateCompilerAddin(ByVal Host As Host) As AddIn
+        Return New TbAiAddin(Host)
+    End Function
+End Module

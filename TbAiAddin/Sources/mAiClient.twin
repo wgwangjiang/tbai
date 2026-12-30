@@ -1,0 +1,2648 @@
+' mAiClient -- the HTTP client that talks to an AI endpoint.
+'
+' The client uses the WinHttp COM object, "WinHttp.WinHttpRequest.5.1", which
+' every Windows has. It is used rather than the WinHTTP functions
+' themselves: the functions need a pointer for every buffer and every
+' value they write out, and a mistake in one of them is a crash rather
+' than a fault that can be read. The COM object takes plain strings and
+' gives plain strings back.
+'
+' Two protocols are supported:
+'
+'   OpenAI      POST {base}/chat/completions
+'               {"model":..,"messages":[..],"temperature":..,"stream":false}
+'               the answer is at choices[0].message.content
+'
+'   Anthropic   POST {base}/v1/messages
+'               {"model":..,"max_tokens":..,"system":..,"messages":[..],
+'                "thinking":{"type":"enabled","budget_tokens":N}}
+'               the answer is at content[0].text
+'
+' A request runs on a thread of its own, so that the IDE's window is not
+' blocked while the server thinks. The thread leaves its result in the
+' shared AiResult, and the caller polls with Completed.
+
+' Typed attachment data only; the caller validates decoded bytes and image signatures.
+Public Class AiImagePart
+    Public MimeType As String
+    Public Base64Data As String
+    Public ByteCount As Long            ' decoded byte count, not base64 length
+End Class
+
+Public Class AiMessage
+    Public Role As String              ' "system", "user" or "assistant"
+    Public Content As String
+    Public Images As Collection         ' AiImagePart items; Nothing/empty means text-only
+    ' When non-empty this item is sent verbatim instead of being built from
+    ' Role/Content. That is how an assistant turn that asked for tools, and
+    ' the "tool" turn that carries a result back, travel in the request.
+    Public RawJson As String
+    ' Local metadata for compacting superseded read_file turns; never sent directly.
+    Public ToolCallId As String
+    Public ToolName As String
+    Public ToolTargetPath As String
+    Public ToolReadRange As String
+    Public ToolStateVersion As Long
+    Public ToolPayloadChars As Long
+End Class
+
+' One tool the model asked to call. The id is the model's own handle: the
+' result sent back has to name it.
+Public Class AiToolCall
+    Public NativeId As Boolean
+    Public Id As String
+    Public Name As String
+    Public Arguments As String         ' the arguments JSON, exactly as sent
+    Public ThoughtSignature As String  ' Gemini 2.5/3 functionCall part thoughtSignature
+End Class
+
+Public Class AiFailure
+    ' The add-in's own reading of the failure (e.g. "the server failed").
+    Public Own As String
+    ' The server's own text, verbatim. Empty when the server said nothing.
+    Public Upstream As String
+    ' The HTTP status, or 0 for a local failure.
+    Public Status As Long
+    ' True when the request itself failed, False when the server answered
+    ' with a body the add-in could not use.
+    Public RequestFailed As Boolean
+End Class
+
+Public Class AiResult
+    Public Ok As Boolean
+    Public HttpStatus As Long
+    Public Body As String              ' the raw response text
+    Public ErrorText As String         ' what went wrong, when Ok is False
+    Public Failure As AiFailure          ' the same failure, split into parts
+    Public Answer As String            ' the text of the answer
+    Public Thinking As String          ' the reasoning text, when there is one
+    Public Protocol As String          ' which protocol produced it, for the reader
+    ' The tools the model asked for in this turn. Nothing or empty means it
+    ' answered instead, so the loop is done.
+    Public RequestToolCount As Long
+    Public RequestHasReadFile As Boolean
+    Public RequestHasReadForm As Boolean
+    Public RequestAttempted As Boolean
+    Public FinishKind As String
+    Public ResponseTruncated As Boolean
+    Public StructuredCallCount As Long
+    Public ProtocolSummary As String
+    Public ToolCalls As Collection
+    ' A dedicated textual DSML call is a protocol anomaly, never an executable call.
+    Public TextToolCall As Boolean
+    Public NativeThinkingBlocksJson As String
+End Class
+
+Public Module mAiClient
+
+    ' The result of the request that is running, and whether it is done.
+    ' Module level because the worker thread writes it and the caller reads
+    ' it; the worker sets Completed only after it has filled the rest in.
+    Private mResult As AiResult
+    Private mCompleted As Boolean
+    Private mBusy As Boolean
+    ' Captured for this request only. Preserve the native code rather than
+    ' guessing timeouts from translated WinHTTP error descriptions.
+    Private mTransportError As Long
+    Private mTransportStage As String
+    Private mTransportTimeoutSeconds As Long
+    Private Const ERROR_WINHTTP_TIMEOUT As Long = 12002
+
+    ' The request body is JSON in UTF-8. WinHttp.Send(text) would encode the
+    ' string with the system ANSI codepage, so non-ASCII (a Chinese question)
+    ' would reach the server as the wrong bytes; Send(byte array) writes the
+    ' bytes verbatim.
+    Private Declare PtrSafe Function WideCharToMultiByte Lib "kernel32" ( _
+        ByVal CodePage As Long, ByVal dwFlags As Long, ByVal lpWideCharStr As LongPtr, _
+        ByVal cchWideChar As Long, ByVal lpMultiByteStr As LongPtr, ByVal cbMultiByte As Long, _
+        ByVal lpDefaultChar As LongPtr, ByVal lpUsedDefaultChar As LongPtr) As Long
+
+    ' Backoff between retries of a rate-limited or failed request.
+    Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
+
+    Public Function Utf8BytesOf(ByVal text As String) As Byte()
+        Dim b() As Byte
+        Dim n As Long
+        n = Len(text)
+        If n <= 0 Then
+            ReDim b(0 To 0)
+            Utf8BytesOf = b
+            Exit Function
+        End If
+        Dim size As Long
+        size = WideCharToMultiByte(65001, 0, StrPtr(text), n, 0, 0, 0, 0)
+        If size > 0 Then
+            ReDim b(0 To size - 1)
+            WideCharToMultiByte 65001, 0, StrPtr(text), n, VarPtr(b(0)), size, 0, 0
+            Utf8BytesOf = b
+            Exit Function
+        End If
+        ' Fallback, only if the API refuses: keep ASCII and mark the rest.
+        ReDim b(0 To n - 1)
+        Dim i As Long
+        Dim ch As Long
+        For i = 1 To n
+            ch = Asc(Mid$(text, i, 1))
+            If ch < 0 Or ch > 255 Then ch = 63
+            b(i - 1) = CByte(ch)
+        Next
+        Utf8BytesOf = b
+    End Function
+
+    ' Execute on the IDE thread: native threads running BASIC/COM caused an
+    ' access violation in BETA 1044. WinHttp sets a bounded timeout.
+    '
+    ' toolsJson is the "tools" array of the request, or "" for a plain
+    ' request. When it is "" the model cannot ask for a tool and this is the
+    ' same request as before; when it is given, the answer may come back as
+    ' tool_calls instead of text (see ParseAnswer).
+    Public Function StartRequest(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                 ByVal systemPrompt As String, _
+                                 Optional ByVal toolsJson As String = "") As Boolean
+        If mBusy Or endpoint Is Nothing Then Exit Function
+        mBusy = True
+        mCompleted = False
+        On Error GoTo Failed
+        Dim result As New AiResult
+        result.Protocol = endpoint.Protocol
+        result.FinishKind = "unknown"
+        Dim emittedTools As String
+        Dim body As String = BuildBody(endpoint, messages, systemPrompt, toolsJson, emittedTools, True)
+        CaptureRequestTools result, emittedTools
+        Dim response As String
+        result.RequestAttempted = True
+        Dim status As Long = Post(endpoint, body, response)
+            Dim protoLower As String = LCase$(endpoint.Protocol)
+        If IsAnthropicCacheControlRejection(protoLower, status, response) Then
+            body = BuildBody(endpoint, messages, systemPrompt, toolsJson, emittedTools, False)
+            CaptureRequestTools result, emittedTools
+            response = ""
+            status = Post(endpoint, body, response)
+        End If
+        result.HttpStatus = status
+        If status >= 200 And status < 300 Then
+            ParseAnswer response, result, endpoint
+        Else
+            Set result.Failure = DescribeFailure(status, response, endpoint)
+            result.ErrorText = DescribeError(status, response, endpoint)
+            ' Keep the raw body: the user-facing caption separates the
+            ' add-in's own reading from the server's own text.
+            result.Body = RedactEndpointSecrets(response, endpoint)
+        End If
+        Set mResult = result
+        mBusy = False
+        mCompleted = True
+        StartRequest = True
+        Exit Function
+    Failed:
+        Dim rawErr As String = Err.Description
+        If result Is Nothing Then Set result = New AiResult
+        PopulateExceptionResult result, rawErr, endpoint
+        Set mResult = result
+        mBusy = False
+        mCompleted = True
+        StartRequest = True
+    End Function
+
+    Public Function IsAnthropicCacheControlRejection(ByVal protocol As String, ByVal status As Long, _
+                                                     ByVal response As String) As Boolean
+        Dim protoLower As String = LCase$(protocol)
+        If (protoLower <> "anthropic" And protoLower <> "claude") Then Exit Function
+        If status <> 400 And status <> 422 Then Exit Function
+        Dim respLower As String = LCase$(response)
+        If InStr(respLower, "cache_control") > 0 Then
+            IsAnthropicCacheControlRejection = True
+        ElseIf InStr(respLower, "system") > 0 And InStr(respLower, "string") > 0 Then
+            IsAnthropicCacheControlRejection = True
+        End If
+    End Function
+
+    Public Sub PopulateExceptionResult(ByVal result As AiResult, ByVal rawErr As String, _
+                                       Optional ByVal endpoint As AiEndpoint = Nothing)
+        If result Is Nothing Then Exit Sub
+        result.Ok = False
+        If Not result.RequestAttempted Then
+            If Len(rawErr) > 0 Then
+                result.ErrorText = RedactEndpointSecrets(rawErr, endpoint)
+            Else
+                result.ErrorText = "请求构造失败，未发送请求。"
+            End If
+        Else
+            result.ErrorText = "工具响应格式无效，未执行调用。"
+            Select Case rawErr
+                Case "structured tool call missing name"
+                    result.ErrorText = "工具响应格式无效：缺少工具名称；未执行调用。"
+                Case "structured tool call missing id"
+                    result.ErrorText = "工具响应格式无效：缺少调用ID；未执行调用。"
+                Case "duplicate structured tool call id"
+                    result.ErrorText = "工具响应格式无效：重复调用ID；未执行调用。"
+                Case "invalid structured function arguments", "structured function arguments must be an object"
+                    result.ErrorText = "工具响应格式无效：调用参数必须为JSON对象；未执行调用。"
+            End Select
+        End If
+        Dim adaptationFailure As New AiFailure
+        adaptationFailure.Own = result.ErrorText
+        adaptationFailure.RequestFailed = False
+        adaptationFailure.Status = result.HttpStatus
+        Set result.Failure = adaptationFailure
+    End Sub
+
+    Public Property Get Completed() As Boolean
+        Completed = mCompleted
+    End Property
+
+    Public Property Get Busy() As Boolean
+        Busy = mBusy Or mHttpStream.IsActive
+    End Property
+
+    Public Property Get Result() As AiResult
+        Set Result = mResult
+    End Property
+
+    Public Function BeginAsyncRequest(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                      ByVal systemPrompt As String, _
+                                      Optional ByVal toolsJson As String = "") As Boolean
+        If Busy Or endpoint Is Nothing Then Exit Function
+        mBusy = True
+        mCompleted = False
+        Set mResult = Nothing
+        If Not mHttpStream.StartAsync(endpoint, messages, systemPrompt, toolsJson) Then
+            mBusy = False
+            Exit Function
+        End If
+        BeginAsyncRequest = True
+    End Function
+
+    Public Function PollAsyncRequest(ByRef streamAnswer As String, ByRef streamThinking As String, _
+                                     ByRef elapsedSec As Long, ByRef phaseNote As String) As Boolean
+        If mCompleted And Not mHttpStream.IsActive Then
+            PollAsyncRequest = True
+            Exit Function
+        End If
+        If mHttpStream.PollAsync(streamAnswer, streamThinking, elapsedSec, phaseNote) Then
+            Set mResult = mHttpStream.TakeResult()
+            mBusy = False
+            mCompleted = True
+            PollAsyncRequest = True
+        End If
+    End Function
+
+    Public Sub CancelAsyncRequest()
+        mHttpStream.CancelAsync
+        mBusy = False
+        mCompleted = False
+        Set mResult = Nothing
+    End Sub
+
+    ' The request body for the endpoint's protocol.
+    Public Function BuildBody(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                              ByVal systemPrompt As String, _
+                              Optional ByVal toolsJson As String = "", _
+                              Optional ByRef emittedTools As String = "", _
+                              Optional ByVal enableCaching As Boolean = True, _
+                              Optional ByVal enableStream As Boolean = False) As String
+        ValidateRequestImages messages
+        emittedTools = toolsJson
+        If Len(toolsJson) > 0 Then
+            Select Case LCase$(endpoint.Protocol)
+                Case "anthropic", "claude"
+                    emittedTools = NativeToolsJson(toolsJson, "anthropic", enableCaching)
+                Case "gemini", "openai-responses"
+                    emittedTools = NativeToolsJson(toolsJson, LCase$(endpoint.Protocol), enableCaching)
+            End Select
+        End If
+        Select Case LCase$(endpoint.Protocol)
+            Case "anthropic", "claude"
+                BuildBody = BuildAnthropicBody(endpoint, messages, systemPrompt, emittedTools, enableCaching, enableStream)
+            Case "gemini"
+                BuildBody = BuildGeminiBody(endpoint, messages, systemPrompt, emittedTools)
+            Case "openai-responses"
+                BuildBody = BuildResponsesBody(endpoint, messages, systemPrompt, emittedTools, enableStream)
+            Case Else
+                BuildBody = BuildOpenAiBody(endpoint, messages, systemPrompt, emittedTools, enableStream)
+        End Select
+    End Function
+
+    ' OpenAI's newer /responses endpoint: the system prompt is "instructions",
+    ' and the turns are "input", not "messages".
+    Private Function BuildResponsesBody(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                        ByVal systemPrompt As String, _
+                                        ByVal toolsJson As String, _
+                                        Optional ByVal enableStream As Boolean = False) As String
+        Dim body As String = "{"
+        body = body & mJson.Field("model", endpoint.Model)
+        If Len(systemPrompt) > 0 Then
+            body = body & ", " & mJson.Field("instructions", systemPrompt)
+        End If
+        body = body & ", " & mJson.RawField("input", MessagesJson(messages, "openai-responses"))
+        If Len(toolsJson) > 0 Then
+            body = body & ", " & mJson.RawField("tools", toolsJson)
+        End If
+        If endpoint.AutoTemperature Then
+            body = body & ", " & mJson.NumberField("temperature", endpoint.Temperature)
+        End If
+        body = body & ", " & mJson.BoolField("stream", enableStream)
+        ' The reasoning effort the endpoint's thinking level asks for. The
+        ' values are the ones the endpoint accepts; "off" leaves it out.
+        Dim effort As String
+        effort = ReasoningEffort(endpoint.ThinkingLevel)
+        If Len(effort) > 0 Then
+            body = body & ", " & mJson.RawField("reasoning", _
+                "{" & mJson.Q() & "effort" & mJson.Q() & ": " & mJson.Quote(effort) & "}")
+        End If
+        body = body & "}"
+        BuildResponsesBody = body
+    End Function
+
+    ' The reasoning effort the endpoint's thinking level asks for. The seven
+    ' levels the settings offer are mapped onto what each API accepts: the
+    ' endpoints have their own vocabularies, and sending an unknown value is
+    ' refused rather than ignored.
+    '
+    '   off    nothing is sent
+    '   low    -> low
+    '   medium -> medium
+    '   high   -> high
+    '   xhigh  -> high, plus the larger budget the other protocols take
+    '   max    -> high (the top value the effort member has)
+    '   ultra  -> high, with the largest budget
+    '
+    ' Only the effort member's own values reach it: "minimal" is a value
+    ' newer models take, and "none" is not one at all, so neither is sent.
+    Private Function ReasoningEffort(ByVal level As String) As String
+        Select Case LCase$(level)
+            Case "low"
+                ReasoningEffort = "low"
+            Case "medium"
+                ReasoningEffort = "medium"
+            Case "high", "xhigh", "max", "ultra"
+                ReasoningEffort = "high"
+            Case Else
+                ReasoningEffort = ""
+        End Select
+    End Function
+
+    ' The budget of tokens an Anthropic-style thinking block is given, for
+    ' the level. Zero means no thinking block at all.
+    Private Function ThinkingBudget(ByVal level As String) As Long
+        Select Case LCase$(level)
+            Case "low"
+                ThinkingBudget = 2048
+            Case "medium"
+                ThinkingBudget = 4096
+            Case "high"
+                ThinkingBudget = 8192
+            Case "xhigh"
+                ThinkingBudget = 16384
+            Case "max"
+                ThinkingBudget = 24576
+            Case "ultra"
+                ThinkingBudget = 32000
+            Case Else
+                ThinkingBudget = 0
+        End Select
+    End Function
+
+    ' Gemini's generateContent: the system prompt goes in systemInstruction,
+    ' and the turns are contents with parts, each part a text.
+    Private Function BuildGeminiBody(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                     ByVal systemPrompt As String, _
+                                     ByVal toolsJson As String) As String
+        Dim body As String = "{"
+        If Len(systemPrompt) > 0 Then
+            body = body & mJson.RawField("systemInstruction", _
+                "{" & mJson.Q() & "parts" & mJson.Q() & ": [{" & mJson.Q() & "text" & mJson.Q() & ": " & _
+                mJson.Quote(systemPrompt) & "}]}") & ", "
+        End If
+        body = body & mJson.RawField("contents", GeminiContentsJson(messages))
+        If Len(toolsJson) > 0 Then
+            body = body & ", " & mJson.RawField("tools", toolsJson)
+        End If
+        Dim gen As String = ""
+        If endpoint.AutoTemperature Then
+            gen = mJson.NumberField("temperature", endpoint.Temperature)
+        End If
+        If Len(gen) > 0 Then gen = gen & ", "
+        ' The thinking budget, where the level asks for one: Gemini counts it
+        ' within maxOutputTokens, so keep maxOutputTokens strictly larger than
+        ' thinkingBudget to avoid rejecting or truncating high/xhigh/max/ultra.
+        Dim gemBudget As Long
+        gemBudget = ThinkingBudget(endpoint.ThinkingLevel)
+        Dim gemMaxTokens As Long = 8192
+        If gemBudget >= gemMaxTokens Then gemMaxTokens = gemBudget + 8192
+        gen = gen & mJson.NumberField("maxOutputTokens", gemMaxTokens)
+        If gemBudget > 0 Then
+            gen = gen & ", " & mJson.RawField("thinkingConfig", _
+                "{" & mJson.Q() & "thinkingBudget" & mJson.Q() & ": " & CStr(gemBudget) & "}")
+        End If
+        body = body & ", " & mJson.RawField("generationConfig", "{" & gen & "}")
+        body = body & "}"
+        BuildGeminiBody = body
+    End Function
+
+    ' The turns as Gemini's contents: a role of "user" or "model", and a
+    ' list of parts each holding one text. An item with RawJson is emitted
+    ' as written, for a functionCall / functionResponse turn.
+    Private Function GeminiContentsJson(ByVal messages As Collection) As String
+        GeminiContentsJson = NativeMessagesJson(messages, "gemini")
+    End Function
+
+    ' Inspect only the small schema fragment actually inserted in the body.
+    Public Sub CaptureRequestTools(ByVal result As AiResult, ByVal emittedTools As String)
+        Dim definitions As JsonValue = mJson.Parse(emittedTools)
+        If LCase$(result.Protocol) = "gemini" Then Set definitions = mJson.At(definitions, "[0].functionDeclarations")
+        result.RequestToolCount = JsonArrayCount(definitions)
+        If result.RequestToolCount = 0 Then Exit Sub
+        Dim definition As JsonValue
+        Dim toolName As String
+        For Each definition In definitions.Items
+            toolName = mJson.AtText(definition, "name")
+            If Len(toolName) = 0 Then toolName = mJson.AtText(definition, "function.name")
+            Select Case toolName
+                Case "read_file": result.RequestHasReadFile = True
+                Case "read_form": result.RequestHasReadForm = True
+            End Select
+        Next
+    End Sub
+
+    Private Function JsonArrayCount(ByVal node As JsonValue) As Long
+        If node Is Nothing Then Exit Function
+        If node.Kind = "array" Then JsonArrayCount = node.Items.Count
+    End Function
+
+    Private Function NativeToolsJson(ByVal tools As String, ByVal protocol As String, _
+                                     Optional ByVal enableCaching As Boolean = True) As String
+        Dim source As JsonValue = mJson.Parse(tools)
+        Dim output As String
+        Dim tool As JsonValue
+        If source Is Nothing Then Err.Raise 5, , "invalid tool schema array"
+        If source.Kind <> "array" Then Err.Raise 5, , "invalid tool schema array"
+        Dim toolIdx As Long = 0
+        Dim toolTotal As Long = source.Items.Count
+        For Each tool In source.Items
+            toolIdx = toolIdx + 1
+            Dim definition As JsonValue = mJson.At(tool, "function")
+            If definition Is Nothing Then Err.Raise 5, , "missing function schema"
+            Dim name As String = mJson.AtText(definition, "name")
+            Dim parameters As JsonValue = mJson.At(definition, "parameters")
+            If Len(name) = 0 Or parameters Is Nothing Then Err.Raise 5, , "invalid function schema"
+            Dim entry As String = mJson.Field("name", name) & "," & mJson.Field("description", mJson.AtText(definition, "description"))
+            If protocol = "anthropic" Then
+                entry = entry & "," & mJson.RawField("input_schema", JsonToText(parameters))
+                If enableCaching And toolIdx = toolTotal Then
+                    entry = entry & "," & mJson.RawField("cache_control", "{" & mJson.Field("type", "ephemeral") & "}")
+                End If
+            Else
+                entry = entry & "," & mJson.RawField("parameters", JsonToText(parameters))
+                If protocol = "openai-responses" Then entry = mJson.Field("type", "function") & "," & entry
+            End If
+            If Len(output) > 0 Then output = output & ","
+            output = output & "{" & entry & "}"
+        Next
+        If protocol = "gemini" Then
+            NativeToolsJson = "[{" & mJson.RawField("functionDeclarations", "[" & output & "]") & "}]"
+        Else
+            NativeToolsJson = "[" & output & "]"
+        End If
+    End Function
+
+    Private Function CallNameFromHistory(ByVal messages As Collection, ByVal callId As String) As String
+        Dim item As AiMessage
+        For Each item In messages
+            If Len(item.RawJson) > 0 Then
+                Dim root As JsonValue = mJson.Parse(item.RawJson)
+                Dim calls As JsonValue = mJson.At(root, "tool_calls")
+                If Not calls Is Nothing Then
+                    If calls.Kind = "array" Then
+                        Dim call As JsonValue
+                        For Each call In calls.Items
+                            If mJson.AtText(call, "id") = callId Then
+                                CallNameFromHistory = mJson.AtText(call, "function.name")
+                                Exit Function
+                            End If
+                        Next
+                    End If
+                End If
+            End If
+        Next
+        Err.Raise 5, , "tool result has no matching assistant call"
+    End Function
+
+    Private Function NativeCallHasId(ByVal messages As Collection, ByVal callId As String) As Boolean
+        Dim item As AiMessage
+        For Each item In messages
+            If Len(item.RawJson) > 0 Then
+                Dim root As JsonValue = mJson.Parse(item.RawJson)
+                Dim calls As JsonValue = mJson.At(root, "tool_calls")
+                If Not calls Is Nothing Then
+                    If calls.Kind = "array" Then
+                        Dim callEntry As JsonValue
+                        For Each callEntry In calls.Items
+                            If mJson.AtText(callEntry, "id") = callId Then
+                                Dim flag As JsonValue = mJson.At(callEntry, "_native_id")
+                                If Not flag Is Nothing Then
+                                    If flag.Kind = "bool" Then NativeCallHasId = flag.Flag
+                                End If
+                                Exit Function
+                            End If
+                        Next
+                    End If
+                End If
+            End If
+        Next
+    End Function
+
+    Private Function NativeRawParts(ByVal raw As String, ByVal protocol As String, ByVal messages As Collection, _
+                                    ByRef wireRole As String) As String
+        Dim root As JsonValue = mJson.Parse(raw)
+        If root Is Nothing Then Err.Raise 5, , "invalid canonical tool message"
+        Dim role As String = mJson.AtText(root, "role")
+        Dim content As String = mJson.AtText(root, "content")
+        Dim callId As String = mJson.AtText(root, "tool_call_id")
+        Dim output As String = ""
+        If role = "tool" Then
+            If Len(callId) = 0 Then Err.Raise 5, , "tool result missing call id"
+            wireRole = "user"
+            If protocol = "anthropic" Or protocol = "claude" Then
+                NativeRawParts = "{" & mJson.Field("type", "tool_result") & "," & mJson.Field("tool_use_id", callId) & "," & mJson.Field("content", content) & "}"
+            ElseIf protocol = "gemini" Then
+                output = "{" & mJson.Field("name", CallNameFromHistory(messages, callId)) & "," & mJson.RawField("response", "{" & mJson.Field("result", content) & "}")
+                If NativeCallHasId(messages, callId) Then output = output & "," & mJson.Field("id", callId)
+                output = output & "}"
+                NativeRawParts = "{" & mJson.RawField("functionResponse", output) & "}"
+            Else
+                NativeRawParts = "{" & mJson.Field("type", "function_call_output") & "," & mJson.Field("call_id", callId) & "," & mJson.Field("output", content) & "}"
+            End If
+            Exit Function
+        End If
+        If role <> "assistant" Then Err.Raise 5, , "unexpected canonical raw message role"
+        If protocol = "gemini" Then wireRole = "model" Else wireRole = "assistant"
+        Dim calls As JsonValue = mJson.At(root, "tool_calls")
+        If calls Is Nothing Then Err.Raise 5, , "assistant message missing calls"
+        If calls.Kind <> "array" Then Err.Raise 5, , "assistant calls are not an array"
+        Dim call As JsonValue
+        For Each call In calls.Items
+            Dim id As String = mJson.AtText(call, "id")
+            Dim name As String = mJson.AtText(call, "function.name")
+            Dim arguments As String = mJson.AtText(call, "function.arguments")
+            If Len(Trim$(arguments)) = 0 Then arguments = "{}"
+            Dim parsed As JsonValue = mJson.Parse(arguments)
+            If Len(id) = 0 Or Len(name) = 0 Or parsed Is Nothing Then Err.Raise 5, , "invalid canonical function call"
+            If parsed.Kind <> "object" Then Err.Raise 5, , "function arguments are not an object"
+            Dim entry As String
+            If protocol = "anthropic" Or protocol = "claude" Then
+                entry = "{" & mJson.Field("type", "tool_use") & "," & mJson.Field("id", id) & "," & mJson.Field("name", name) & "," & mJson.RawField("input", JsonToText(parsed)) & "}"
+            ElseIf protocol = "gemini" Then
+                Dim nativeFunctionBody As String = mJson.Field("name", name) & "," & mJson.RawField("args", JsonToText(parsed))
+                If NativeCallHasId(messages, id) Then nativeFunctionBody = nativeFunctionBody & "," & mJson.Field("id", id)
+                entry = "{" & mJson.RawField("functionCall", "{" & nativeFunctionBody & "}")
+                Dim thoughtSig As String = mJson.AtText(call, "_thought_signature")
+                If Len(thoughtSig) > 0 Then entry = entry & "," & mJson.Field("thoughtSignature", thoughtSig)
+                entry = entry & "}"
+            Else
+                entry = "{" & mJson.Field("type", "function_call") & "," & mJson.Field("call_id", id) & "," & mJson.Field("name", name) & "," & mJson.Field("arguments", arguments) & "}"
+            End If
+            If Len(output) > 0 Then output = output & ","
+            output = output & entry
+        Next
+        If protocol = "anthropic" Or protocol = "claude" Then
+            If Len(content) > 0 Then output = "{" & mJson.Field("type", "text") & "," & mJson.Field("text", content) & "}," & output
+            Dim thinkingPrefix As String = ""
+            Dim thinkingNode As JsonValue = mJson.At(root, "_native_thinking_blocks")
+            If Not thinkingNode Is Nothing Then
+                If thinkingNode.Kind = "array" Then
+                    Dim thinkingBlock As JsonValue
+                    For Each thinkingBlock In thinkingNode.Items
+                        If Len(thinkingPrefix) > 0 Then thinkingPrefix = thinkingPrefix & ","
+                        thinkingPrefix = thinkingPrefix & JsonToText(thinkingBlock)
+                    Next
+                End If
+            End If
+            If Len(thinkingPrefix) > 0 Then
+                If Len(output) > 0 Then output = "," & output
+                output = thinkingPrefix & output
+            End If
+            NativeRawParts = output
+        ElseIf protocol = "gemini" Then
+            If Len(content) > 0 Then output = "{" & mJson.Field("text", content) & "}," & output
+            NativeRawParts = output
+        Else
+            If Len(content) > 0 Then output = "{" & mJson.Field("role", "assistant") & "," & mJson.Field("content", content) & "}," & output
+            NativeRawParts = output
+        End If
+    End Function
+
+    Private Function CleanOpenAiRawTurn(ByVal raw As String) As String
+        Dim root As JsonValue = mJson.Parse(raw)
+        If root Is Nothing Then Err.Raise 5, , "invalid canonical tool message"
+        Dim role As String = mJson.AtText(root, "role")
+        Dim content As String = mJson.AtText(root, "content")
+        If role = "tool" Then
+            CleanOpenAiRawTurn = "{" & mJson.Field("role", "tool") & ", " & _
+                mJson.Field("tool_call_id", mJson.AtText(root, "tool_call_id")) & ", " & _
+                mJson.Field("content", content) & "}"
+            Exit Function
+        End If
+        If role <> "assistant" Then
+            CleanOpenAiRawTurn = raw
+            Exit Function
+        End If
+        Dim calls As JsonValue = mJson.At(root, "tool_calls")
+        Dim hasCallArray As Boolean = False
+        If Not calls Is Nothing Then hasCallArray = (calls.Kind = "array")
+        If Not hasCallArray Then
+            CleanOpenAiRawTurn = raw
+            Exit Function
+        End If
+        Dim items As String = ""
+        Dim callEntry As JsonValue
+        For Each callEntry In calls.Items
+            Dim args As String = mJson.AtText(callEntry, "function.arguments")
+            If Len(Trim$(args)) = 0 Then args = "{}"
+            If Len(items) > 0 Then items = items & ", "
+            items = items & "{" & mJson.Field("id", mJson.AtText(callEntry, "id")) & ", " & _
+                mJson.Field("type", "function") & ", " & _
+                mJson.RawField("function", "{" & mJson.Field("name", mJson.AtText(callEntry, "function.name")) & ", " & _
+                mJson.Field("arguments", args) & "}") & "}"
+        Next
+        CleanOpenAiRawTurn = "{" & mJson.Field("role", "assistant") & ", " & _
+            mJson.Field("content", content) & ", " & mJson.RawField("tool_calls", "[" & items & "]") & "}"
+    End Function
+
+    Private Function InjectLastBlockCacheControl(ByVal partsJson As String) As String
+        InjectLastBlockCacheControl = partsJson
+        Dim arr As JsonValue = mJson.Parse("[" & partsJson & "]")
+        If arr Is Nothing Then Exit Function
+        If arr.Kind <> "array" Then Exit Function
+        If arr.Items.Count = 0 Then Exit Function
+        Dim lastItem As JsonValue = arr.Items(arr.Items.Count)
+        If lastItem Is Nothing Then Exit Function
+        If lastItem.Kind <> "object" Then Exit Function
+        If mJson.AtText(lastItem, "type") = "text" And Len(mJson.AtText(lastItem, "text")) = 0 Then Exit Function
+        Dim trimmed As String = RTrim$(partsJson)
+        If Right$(trimmed, 1) <> "}" Then Exit Function
+        InjectLastBlockCacheControl = Left$(trimmed, Len(trimmed) - 1) & ", " & mJson.RawField("cache_control", "{" & mJson.Field("type", "ephemeral") & "}") & "}"
+    End Function
+
+    Private Function NativeMessagesJson(ByVal messages As Collection, ByVal protocol As String, _
+                                        Optional ByVal enableCaching As Boolean = True) As String
+        Dim partsField As String = IIf(protocol = "gemini", "parts", "content")
+        Dim assistantRole As String = IIf(protocol = "gemini", "model", "assistant")
+        Dim turnRoles As New Collection
+        Dim turnParts As New Collection
+        Dim currentRole As String = ""
+        Dim currentParts As String = ""
+        Dim lastUserTurnIdx As Long = 0
+        Dim i As Long
+        For i = 1 To messages.Count
+            Dim item As AiMessage = messages(i)
+            Dim hasImages As Boolean = ValidateMessageImages(item)
+            Dim itemRole As String = ""
+            Dim itemParts As String = ""
+            If Len(item.RawJson) > 0 Then
+                itemParts = NativeRawParts(item.RawJson, protocol, messages, itemRole)
+            Else
+                If LCase$(item.Role) = "assistant" Then itemRole = assistantRole Else itemRole = "user"
+                If hasImages Then
+                    Dim imageArr As String = ImageContentJson(item, protocol)
+                    If Len(imageArr) >= 2 Then itemParts = Mid$(imageArr, 2, Len(imageArr) - 2)
+                ElseIf protocol = "gemini" Then
+                    itemParts = "{" & mJson.Field("text", item.Content) & "}"
+                Else
+                    itemParts = "{" & mJson.Field("type", "text") & ", " & mJson.Field("text", item.Content) & "}"
+                End If
+            End If
+            If itemRole = currentRole And Len(currentRole) > 0 Then
+                If Len(itemParts) > 0 Then
+                    If Len(currentParts) > 0 Then currentParts = currentParts & ", "
+                    currentParts = currentParts & itemParts
+                End If
+            Else
+                If Len(currentRole) > 0 Then
+                    turnRoles.Add currentRole
+                    turnParts.Add currentParts
+                    If currentRole = "user" Then lastUserTurnIdx = turnRoles.Count
+                End If
+                currentRole = itemRole
+                currentParts = itemParts
+            End If
+        Next
+        If Len(currentRole) > 0 Then
+            turnRoles.Add currentRole
+            turnParts.Add currentParts
+            If currentRole = "user" Then lastUserTurnIdx = turnRoles.Count
+        End If
+        Dim applyUserCache As Boolean = ((protocol = "anthropic" Or protocol = "claude") And enableCaching And lastUserTurnIdx > 0)
+        Dim result As String = "["
+        Dim t As Long
+        For t = 1 To turnRoles.Count
+            If t > 1 Then result = result & ", "
+            Dim tParts As String = CStr(turnParts(t))
+            If applyUserCache And t = lastUserTurnIdx Then tParts = InjectLastBlockCacheControl(tParts)
+            result = result & "{" & mJson.Field("role", CStr(turnRoles(t))) & ", " & mJson.RawField(partsField, "[" & tParts & "]") & "}"
+        Next
+        NativeMessagesJson = result & "]"
+    End Function
+
+    Private Function NativeRawTurn(ByVal raw As String, ByVal protocol As String, ByVal messages As Collection) As String
+        Dim wireRole As String = ""
+        Dim parts As String = NativeRawParts(raw, protocol, messages, wireRole)
+        If protocol = "anthropic" Or protocol = "claude" Then
+            NativeRawTurn = "{" & mJson.Field("role", wireRole) & "," & mJson.RawField("content", "[" & parts & "]") & "}"
+        ElseIf protocol = "gemini" Then
+            NativeRawTurn = "{" & mJson.Field("role", wireRole) & "," & mJson.RawField("parts", "[" & parts & "]") & "}"
+        Else
+            NativeRawTurn = parts
+        End If
+    End Function
+
+    Private Function BuildOpenAiBody(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                     ByVal systemPrompt As String, _
+                                     ByVal toolsJson As String, _
+                                     Optional ByVal enableStream As Boolean = False) As String
+        Dim allMessages As New Collection
+        If Len(systemPrompt) > 0 Then
+            Dim sys As New AiMessage
+            sys.Role = "system"
+            sys.Content = systemPrompt
+            allMessages.Add sys
+        End If
+        Dim message As AiMessage
+        For Each message In messages
+            allMessages.Add message
+        Next
+
+        Dim body As String = "{"
+        body = body & mJson.Field("model", endpoint.Model)
+        body = body & ", " & mJson.RawField("messages", MessagesJson(allMessages))
+        If Len(toolsJson) > 0 Then
+            body = body & ", " & mJson.RawField("tools", toolsJson)
+            ' "auto": the model decides. Left out when no tools are given.
+            body = body & ", " & mJson.RawField("tool_choice", mJson.Quote("auto"))
+        End If
+        If endpoint.AutoTemperature Then
+            body = body & ", " & mJson.NumberField("temperature", endpoint.Temperature)
+        End If
+        ' OpenAI-compatible providers do not agree on this optional member.
+        ' The configured DeepSeek endpoints accept it and return visible
+        ' `reasoning`; the GLM endpoint was observed to hide reasoning when it
+        ' was forced, so only DeepSeek models receive it.
+        If InStr(LCase$(endpoint.Model), "deepseek") > 0 Then
+            Dim effort As String
+            effort = ReasoningEffort(endpoint.ThinkingLevel)
+            If Len(effort) > 0 Then
+                body = body & ", " & mJson.Field("reasoning_effort", effort)
+            End If
+        End If
+        body = body & ", " & mJson.BoolField("stream", enableStream)
+        body = body & "}"
+        BuildOpenAiBody = body
+    End Function
+
+    Private Function BuildAnthropicBody(ByVal endpoint As AiEndpoint, ByVal messages As Collection, _
+                                        ByVal systemPrompt As String, _
+                                        ByVal toolsJson As String, _
+                                        Optional ByVal enableCaching As Boolean = True, _
+                                        Optional ByVal enableStream As Boolean = False) As String
+        Dim body As String = "{"
+        body = body & mJson.Field("model", endpoint.Model)
+        Dim budget As Long = ThinkingBudget(endpoint.ThinkingLevel)
+        Dim maxOutputTokens As Long = 8192
+        If budget >= maxOutputTokens Then maxOutputTokens = budget + 1024
+        body = body & ", " & mJson.NumberField("max_tokens", maxOutputTokens)
+        If Len(systemPrompt) > 0 Then
+            If enableCaching Then
+                body = body & ", " & mJson.RawField("system", "[{" & mJson.Field("type", "text") & ", " & _
+                    mJson.Field("text", systemPrompt) & ", " & _
+                    mJson.RawField("cache_control", "{" & mJson.Field("type", "ephemeral") & "}") & "}]")
+            Else
+                body = body & ", " & mJson.Field("system", systemPrompt)
+            End If
+        End If
+        body = body & ", " & mJson.RawField("messages", MessagesJson(messages, "anthropic", enableCaching))
+        If Len(toolsJson) > 0 Then
+            body = body & ", " & mJson.RawField("tools", toolsJson)
+        End If
+        If endpoint.AutoTemperature Then
+            body = body & ", " & mJson.NumberField("temperature", endpoint.Temperature)
+        End If
+        ' Anthropic's extended thinking asks for a budget of tokens for the
+        ' reasoning; the level sets how large it is, from ThinkingBudget.
+        If budget > 0 Then
+            body = body & ", " & ThinkingJson(budget)
+        End If
+        If enableStream Then
+            body = body & ", " & mJson.BoolField("stream", True)
+        End If
+        body = body & "}"
+        BuildAnthropicBody = body
+    End Function
+
+    ' The thinking member, with the budget of tokens.
+    Private Function ThinkingJson(ByVal budget As Long) As String
+        ThinkingJson = mJson.Q() & "thinking" & mJson.Q() & ": {" & _
+            mJson.Q() & "type" & mJson.Q() & ": " & mJson.Q() & "enabled" & mJson.Q() & ", " & _
+            mJson.Q() & "budget_tokens" & mJson.Q() & ": " & CStr(budget) & "}"
+    End Function
+
+    ' The messages as a JSON array of {"role":..,"content":..} items. An item
+    ' whose RawJson is set is emitted exactly as written: that is how an
+    ' assistant turn holding tool_calls, and the tool turn carrying a
+    ' result, travel back to the server.
+    Private Function MessagesJson(ByVal messages As Collection, _
+                                  Optional ByVal protocol As String = "openai", _
+                                  Optional ByVal enableCaching As Boolean = True) As String
+        Dim proto As String = LCase$(protocol)
+        If proto = "anthropic" Or proto = "claude" Then
+            MessagesJson = NativeMessagesJson(messages, "anthropic", enableCaching)
+            Exit Function
+        End If
+        Dim result As String = "["
+        Dim i As Long
+        For i = 1 To messages.Count
+            Dim item As AiMessage = messages(i)
+            Dim hasImages As Boolean = ValidateMessageImages(item)
+            If i > 1 Then result = result & ", "
+            If Len(item.RawJson) > 0 Then
+                If proto = "openai" Then
+                    result = result & CleanOpenAiRawTurn(item.RawJson)
+                Else
+                    result = result & NativeRawTurn(item.RawJson, proto, messages)
+                End If
+            Else
+                result = result & "{"
+                result = result & mJson.Q() & "role" & mJson.Q() & ": " & mJson.Quote(item.Role)
+                If hasImages Then
+                    result = result & ", " & mJson.RawField("content", ImageContentJson(item, protocol))
+                Else
+                    result = result & ", " & mJson.Q() & "content" & mJson.Q() & ": " & mJson.Quote(item.Content)
+                End If
+                result = result & "}"
+            End If
+        Next
+        result = result & "]"
+        MessagesJson = result
+    End Function
+
+    ' Attachment limits are per message. ByteCount is supplied by the byte-validating
+    ' caller; this wire layer does not decode base64 or inspect image signatures.
+    Private Const MAX_MESSAGE_IMAGES As Long = 8
+    Private Const MAX_MESSAGE_IMAGE_BYTES As Long = 33554432
+    Private Const MAX_REQUEST_IMAGES As Long = 16
+    Private Const MAX_REQUEST_IMAGE_BYTES As Long = 67108864
+
+    ' Bound the complete request before any protocol builder or HTTP call.
+    Private Sub ValidateRequestImages(ByVal messages As Collection)
+        Dim imageCount As Long = 0
+        Dim totalBytes As Long = 0
+        Dim item As AiMessage
+        For Each item In messages
+            If ValidateMessageImages(item) Then
+                If item.Images.Count > MAX_REQUEST_IMAGES - imageCount Then
+                    Err.Raise 5, "mAiClient.ValidateRequestImages", "A request can contain at most 16 images."
+                End If
+                imageCount = imageCount + item.Images.Count
+                Dim image As AiImagePart
+                For Each image In item.Images
+                    If image.ByteCount > MAX_REQUEST_IMAGE_BYTES - totalBytes Then
+                        Err.Raise 5, "mAiClient.ValidateRequestImages", "Request images exceed 64 MiB decoded."
+                    End If
+                    totalBytes = totalBytes + image.ByteCount
+                Next
+            End If
+        Next
+    End Sub
+
+    Private Function ValidateMessageImages(ByVal item As AiMessage) As Boolean
+        If item.Images Is Nothing Then Exit Function
+        If item.Images.Count = 0 Then Exit Function
+        If Len(item.RawJson) > 0 Then
+            Err.Raise 5, "mAiClient.ValidateMessageImages", "RawJson and Images cannot be combined."
+        End If
+        If item.Images.Count > MAX_MESSAGE_IMAGES Then
+            Err.Raise 5, "mAiClient.ValidateMessageImages", "A message can contain at most 8 images."
+        End If
+        Dim totalBytes As Long = 0
+        Dim i As Long
+        For i = 1 To item.Images.Count
+            Dim image As AiImagePart = item.Images(i)
+            If image Is Nothing Then
+                Err.Raise 5, "mAiClient.ValidateMessageImages", "An image part is missing."
+            End If
+            Select Case LCase$(image.MimeType)
+                Case "image/png", "image/jpeg"
+                Case Else
+                    Err.Raise 5, "mAiClient.ValidateMessageImages", "Only PNG and JPEG images are supported."
+            End Select
+            If image.ByteCount <= 0 Or Len(image.Base64Data) = 0 Then
+                Err.Raise 5, "mAiClient.ValidateMessageImages", "An image must contain validated bytes and base64 data."
+            End If
+            ' Subtract before adding so a hostile Long cannot overflow the sum.
+            If image.ByteCount > MAX_MESSAGE_IMAGE_BYTES - totalBytes Then
+                Err.Raise 5, "mAiClient.ValidateMessageImages", "Message images exceed 32 MiB decoded."
+            End If
+            totalBytes = totalBytes + image.ByteCount
+        Next
+        ValidateMessageImages = True
+    End Function
+
+    ' Called only after validation; values always pass through JSON string quoting.
+    ' RawJson remains reserved for existing tool turns, never for attachments.
+    Private Function ImageContentJson(ByVal item As AiMessage, ByVal protocol As String) As String
+        Dim textPart As String
+        Select Case LCase$(protocol)
+            Case "openai-responses"
+                textPart = "{" & mJson.Field("type", "input_text") & ", " & mJson.Field("text", item.Content) & "}"
+            Case "gemini"
+                textPart = "{" & mJson.Field("text", item.Content) & "}"
+            Case Else
+                textPart = "{" & mJson.Field("type", "text") & ", " & mJson.Field("text", item.Content) & "}"
+        End Select
+        Dim result As String = "[" & textPart
+        Dim i As Long
+        For i = 1 To item.Images.Count
+            Dim image As AiImagePart = item.Images(i)
+            Dim mime As String = LCase$(image.MimeType)
+            Dim imagePart As String
+            Dim source As String
+            Select Case LCase$(protocol)
+                Case "openai-responses"
+                    imagePart = "{" & mJson.Field("type", "input_image") & ", " & _
+                        mJson.Field("image_url", "data:" & mime & ";base64," & image.Base64Data) & "}"
+                Case "anthropic", "claude"
+                    source = "{" & mJson.Field("type", "base64") & ", " & _
+                        mJson.Field("media_type", mime) & ", " & mJson.Field("data", image.Base64Data) & "}"
+                    imagePart = "{" & mJson.Field("type", "image") & ", " & mJson.RawField("source", source) & "}"
+                Case "gemini"
+                    source = "{" & mJson.Field("mimeType", mime) & ", " & mJson.Field("data", image.Base64Data) & "}"
+                    imagePart = "{" & mJson.RawField("inlineData", source) & "}"
+                Case Else
+                    source = "{" & mJson.Field("url", "data:" & mime & ";base64," & image.Base64Data) & "}"
+                    imagePart = "{" & mJson.Field("type", "image_url") & ", " & mJson.RawField("image_url", source) & "}"
+            End Select
+            result = result & ", " & imagePart
+        Next
+        ImageContentJson = result & "]"
+    End Function
+
+    ' The answer out of the response text, for the protocol.
+    Public Sub ParseAnswer(ByVal response As String, ByVal result As AiResult, Optional ByVal endpoint As AiEndpoint = Nothing)
+        Dim root As JsonValue = mJson.Parse(response)
+        If root Is Nothing Then
+            result.Ok = False
+            result.ErrorText = "the server's answer was not JSON"
+            result.Body = RedactEndpointSecrets(response, endpoint)
+            Dim notJson As New AiFailure
+            notJson.Own = "the server's answer was not JSON"
+            notJson.Status = 200
+            notJson.RequestFailed = False
+            Set result.Failure = notJson
+            Exit Sub
+        End If
+        Dim errorText As String = mJson.AtAnyText(root, "error.message")
+        If Len(errorText) = 0 Then
+            If mJson.At(root, "choices") Is Nothing And mJson.At(root, "candidates") Is Nothing And _
+               mJson.At(root, "output") Is Nothing And Not HasContentArray(root) Then
+                errorText = mJson.AtAnyText(root, "message")
+            End If
+        End If
+        If Len(errorText) > 0 Then
+            errorText = RedactEndpointSecrets(errorText, endpoint)
+            result.Ok = False
+            result.ErrorText = errorText
+            result.Body = RedactEndpointSecrets(response, endpoint)
+            Dim bodyError As New AiFailure
+            bodyError.Own = errorText
+            bodyError.Upstream = errorText
+            bodyError.Status = 200
+            bodyError.RequestFailed = False
+            Set result.Failure = bodyError
+            Exit Sub
+        End If
+
+        Dim answer As String
+        Dim thinking As String
+        Dim protocol As String
+        protocol = LCase$(result.Protocol)
+        If protocol = "" Then protocol = "openai"
+
+        ReadFinishMetadata root, result
+        Dim blocks As JsonValue
+        Dim block As JsonValue
+        If protocol = "gemini" Then
+            Set blocks = mJson.At(root, "candidates[0].content.parts")
+            If Not blocks Is Nothing Then
+                If blocks.Kind = "array" Then
+                    For Each block In blocks.Items
+                        Dim thoughtFlag As JsonValue = mJson.At(block, "thought")
+                        Dim isThought As Boolean
+                        isThought = False
+                        If Not thoughtFlag Is Nothing Then
+                            If thoughtFlag.Kind = "bool" Then isThought = thoughtFlag.Flag
+                        End If
+                        If isThought Then
+                            thinking = thinking & mJson.AtText(block, "text")
+                        Else
+                            answer = answer & mJson.AtText(block, "text")
+                        End If
+                    Next
+                End If
+            End If
+        ElseIf protocol = "openai-responses" Then
+            answer = mJson.AtText(root, "output_text")
+            Set blocks = mJson.At(root, "output")
+            If Not blocks Is Nothing Then
+                If blocks.Kind = "array" Then
+                    For Each block In blocks.Items
+                        Dim segments As JsonValue
+                        Dim segment As JsonValue
+                        If Len(mJson.AtText(root, "output_text")) = 0 Then
+                            Set segments = mJson.At(block, "content")
+                            If Not segments Is Nothing Then
+                                If segments.Kind = "array" Then
+                                    For Each segment In segments.Items
+                                        answer = answer & mJson.AtText(segment, "text")
+                                    Next
+                                End If
+                            End If
+                        End If
+                        Set segments = mJson.At(block, "summary")
+                        If Not segments Is Nothing Then
+                            If segments.Kind = "array" Then
+                                For Each segment In segments.Items
+                                    thinking = thinking & mJson.AtText(segment, "text")
+                                Next
+                            End If
+                        End If
+                    Next
+                End If
+            End If
+        ElseIf protocol = "anthropic" Or protocol = "claude" Or HasContentArray(root) Then
+            Set blocks = mJson.At(root, "content")
+            If Not blocks Is Nothing Then
+                If blocks.Kind = "array" Then
+                    Dim thinkingBlocksItems As String = ""
+                    For Each block In blocks.Items
+                        Dim blockType As String = mJson.AtText(block, "type")
+                        If blockType = "thinking" Then
+                            thinking = thinking & mJson.AtText(block, "thinking")
+                            If Len(thinkingBlocksItems) > 0 Then thinkingBlocksItems = thinkingBlocksItems & ", "
+                            thinkingBlocksItems = thinkingBlocksItems & JsonToText(block)
+                        ElseIf blockType = "redacted_thinking" Then
+                            If Len(thinkingBlocksItems) > 0 Then thinkingBlocksItems = thinkingBlocksItems & ", "
+                            thinkingBlocksItems = thinkingBlocksItems & JsonToText(block)
+                        ElseIf blockType = "text" Then
+                            answer = answer & mJson.AtText(block, "text")
+                        End If
+                    Next
+                    If Len(thinkingBlocksItems) > 0 Then result.NativeThinkingBlocksJson = "[" & thinkingBlocksItems & "]"
+                End If
+            End If
+        Else
+            answer = mJson.AtText(root, "choices[0].message.content")
+            If Len(answer) = 0 Then answer = mJson.AtText(root, "choices[0].text")
+            thinking = mJson.AtText(root, "choices[0].message.reasoning_content")
+            If Len(thinking) = 0 Then thinking = mJson.AtText(root, "choices[0].message.reasoning")
+            If Len(thinking) = 0 Then thinking = mJson.AtText(root, "choices[0].message.thinking")
+        End If
+        ' The tools the model asked for. An answer can be tools with no text
+        ' at all, so this is read before the "no text" check below.
+        Dim parsedTools As Collection
+        Set parsedTools = ReadToolCalls(root, protocol)
+        FinalizeParsedAnswer result, answer, thinking, parsedTools, response, endpoint
+    End Sub
+
+    Public Sub ValidateToolCallCollection(ByVal calls As Collection)
+        If calls Is Nothing Then Exit Sub
+        Dim seenIds As New Collection
+        Dim tc As AiToolCall
+        For Each tc In calls
+            If tc Is Nothing Then Err.Raise 5, , "structured tool call missing name"
+            If Len(tc.Name) = 0 Then Err.Raise 5, , "structured tool call missing name"
+            If Len(tc.Id) = 0 Then Err.Raise 5, , "structured tool call missing id"
+            Dim prevId As AiToolCall
+            For Each prevId In seenIds
+                If prevId.Id = tc.Id Then Err.Raise 5, , "duplicate structured tool call id"
+            Next
+            If Len(Trim$(tc.Arguments)) = 0 Then tc.Arguments = "{}"
+            Dim checked As JsonValue
+            Set checked = mJson.Parse(tc.Arguments)
+            If checked Is Nothing Then Err.Raise 5, , "invalid structured function arguments"
+            If checked.Kind <> "object" Then Err.Raise 5, , "structured function arguments must be an object"
+            seenIds.Add tc
+        Next
+    End Sub
+
+    Public Sub FinalizeParsedAnswer(ByVal result As AiResult, ByVal answer As String, _
+                                    ByVal thinking As String, ByVal toolCalls As Collection, _
+                                    ByVal rawResponse As String, _
+                                    Optional ByVal endpoint As AiEndpoint = Nothing)
+        If result Is Nothing Then Exit Sub
+        Dim hasTools As Boolean = False
+        If Not toolCalls Is Nothing Then
+            If toolCalls.Count > 0 Then
+                ValidateToolCallCollection toolCalls
+                Set result.ToolCalls = toolCalls
+                hasTools = True
+            Else
+                Set result.ToolCalls = Nothing
+            End If
+        Else
+            Set result.ToolCalls = Nothing
+        End If
+        result.StructuredCallCount = 0
+        If Not result.ToolCalls Is Nothing Then result.StructuredCallCount = result.ToolCalls.Count
+        If Len(result.FinishKind) = 0 Then result.FinishKind = "unknown"
+        result.ProtocolSummary = "tools=" & CStr(result.RequestToolCount) & ";calls=" & CStr(result.StructuredCallCount) & ";finish=" & result.FinishKind
+        ' Recognise only whole dedicated call blocks, not prose/fenced examples.
+        ' Never interpret their parameters. Structured calls remain authoritative:
+        ' when there are any, the model really did call the tool, so the text
+        ' is only markup that leaked next to it -- it is dropped, but the
+        ' accompanying words stay, and no recovery is triggered.
+        Dim answerIsTextCall As Boolean = IsTextToolCall(answer)
+        Dim thinkingIsTextCall As Boolean = IsTextToolCall(thinking)
+        result.TextToolCall = (answerIsTextCall Or thinkingIsTextCall) And Not hasTools
+        If answerIsTextCall And Not hasTools Then answer = ""
+        If thinkingIsTextCall Then thinking = ""
+        If Len(answer) = 0 And Not hasTools And Not result.TextToolCall Then
+            result.Ok = False
+            result.ErrorText = "the server's answer had no text in it"
+            result.Body = RedactEndpointSecrets(rawResponse, endpoint)
+            Dim emptyFailure As New AiFailure
+            emptyFailure.Own = result.ErrorText
+            emptyFailure.Status = 200
+            emptyFailure.RequestFailed = False
+            Set result.Failure = emptyFailure
+            Exit Sub
+        End If
+        result.Answer = answer
+        result.Thinking = thinking
+        result.Ok = True
+    End Sub
+
+    Public Sub ApplyFinishReason(ByVal finish As String, ByVal result As AiResult)
+        If result Is Nothing Then Exit Sub
+        Select Case LCase$(finish)
+            Case "stop", "end_turn", "stop_sequence", "completed": result.FinishKind = "stop"
+            Case "tool_calls", "function_call", "tool_use": result.FinishKind = "tool_calls"
+            Case "length", "max_tokens", "max_output_tokens": result.FinishKind = "length"
+            Case "incomplete": result.FinishKind = "incomplete"
+            Case "": result.FinishKind = "unknown"
+            Case Else: result.FinishKind = "other"
+        End Select
+        result.ResponseTruncated = (result.FinishKind = "length" Or result.FinishKind = "incomplete")
+        result.ProtocolSummary = "tools=" & CStr(result.RequestToolCount) & ";calls=0;finish=" & result.FinishKind
+    End Sub
+
+    Private Sub ReadFinishMetadata(ByVal root As JsonValue, ByVal result As AiResult)
+        Dim finish As String
+        result.FinishKind = "unknown"
+        Select Case LCase$(result.Protocol)
+            Case "anthropic", "claude": finish = mJson.AtText(root, "stop_reason")
+            Case "gemini": finish = mJson.AtText(root, "candidates[0].finishReason")
+            Case "openai-responses": finish = mJson.AtText(root, "status")
+            Case Else: finish = mJson.AtText(root, "choices[0].finish_reason")
+        End Select
+        ApplyFinishReason finish, result
+    End Sub
+
+    ' Detection only: no tool names/arguments are extracted or executed here.
+    ' Removing whitespace accommodates both <|DSML| calls> and full-width pipes.
+    ' Anchoring the entire value excludes explanations, quotes and code fences.
+    Private Function IsTextToolCall(ByVal text As String) As Boolean
+        Dim compact As String = LCase$(Replace(text, ChrW$(&HFF5C&), "|"))
+        compact = Replace(Replace(Replace(Replace(compact, " ", ""), vbTab, ""), vbCr, ""), vbLf, "")
+        If Len(compact) = 0 Then Exit Function
+        ' A real endpoint was observed emitting "<||DSML||calls>" (doubled
+        ' pipes throughout, e.g. also "</||DSML||invoke>") instead of the
+        ' single-pipe "<|DSML|calls>" this file otherwise expects -- very
+        ' likely the chat UI's own markdown rendering of a literal "|" (a
+        ' table-cell separator in markdown) rather than a second model
+        ' dialect, but either way the underlying text truly has the doubled
+        ' character. Collapsing any run of 2+ "|" down to one normalises
+        ' that before every detector below runs, with no effect on the
+        ' other three detectors (none of their literal markers contain "|").
+        Do While InStr(compact, "||") > 0
+            compact = Replace(compact, "||", "|")
+        Loop
+        If HasTextToolCallSuffix(compact, True) Then
+            IsTextToolCall = True
+            Exit Function
+        End If
+        ' A fenced block is still a call block: strip one layer of fences.
+        ' Handle both a whole-response fence and a trailing fence after prose.
+        If Right$(compact, 3) = "```" And Len(compact) >= 6 Then
+            If Left$(compact, 3) = "```" Then
+                Dim wholeUnfenced As String = Mid$(compact, 4, Len(compact) - 6)
+                If HasTextToolCallSuffix(wholeUnfenced, True) Then
+                    IsTextToolCall = True
+                    Exit Function
+                End If
+            Else
+                Dim fenceStart As Long = InStrRev(compact, "```", Len(compact) - 3)
+                If fenceStart > 0 Then
+                    Dim tailUnfenced As String = Mid$(compact, fenceStart + 3, Len(compact) - fenceStart - 5)
+                    If HasTextToolCallSuffix(tailUnfenced, False) Then
+                        IsTextToolCall = True
+                        Exit Function
+                    End If
+                End If
+            End If
+        End If
+    End Function
+
+    Private Function HasTextToolCallSuffix(ByVal compact As String, ByVal allowBareBrackets As Boolean) As Boolean
+        If Len(compact) = 0 Then Exit Function
+        If EndsWithDsmlTextToolCall(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithTaggedTextToolCall(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithLlamaFunctionTag(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithMistralToolCallsTag(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithToolUseTag(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithGemmaToolCall(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf EndsWithQwenCoderToolCall(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf allowBareBrackets And EndsWithPythonicCallList(compact) Then
+            HasTextToolCallSuffix = True
+        ElseIf allowBareBrackets Then
+            HasTextToolCallSuffix = EndsWithXlamToolArray(compact)
+        End If
+    End Function
+
+    ' Same suffix scan as EndsWithDsmlTextToolCall, for the <tool_use>
+    ' wrapper (IsToolUseTag, defined below).
+    Private Function EndsWithToolUseTag(ByVal compact As String) As Boolean
+        Dim marker As String = "<tool_use>"
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, marker)
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsToolUseTag(Mid$(compact, pos)) Then
+                EndsWithToolUseTag = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    ' The <tool_use><tool_name>NAME</tool_name>[<parameters>...</parameters>]
+    ' </tool_use> pseudo-tool-call markup, one or more back to back,
+    ' observed verbatim from a real endpoint. Unlike <tool_call> (which
+    ' carries either a JSON object or a bare call expression as its whole
+    ' body) this wrapper splits the name and the arguments into two
+    ' dedicated child tags; <parameters> may be omitted entirely for a
+    ' no-argument call, but when present it is never parsed for real
+    ' arguments, only shape-checked (LooksLikeToolUseBody), same philosophy
+    ' as the rest of this file.
+    Private Function IsToolUseTag(ByVal compact As String) As Boolean
+        If Len(compact) = 0 Then Exit Function
+        Dim openTag As String = "<tool_use>"
+        Dim closeTag As String = "</tool_use>"
+        Dim callsSeen As Long
+        Do While Len(compact) > 0
+            If Left$(compact, Len(openTag)) <> openTag Then Exit Function
+            Dim closePos As Long = InStr(compact, closeTag)
+            If closePos = 0 Then Exit Function
+            Dim inner As String = Mid$(compact, Len(openTag) + 1, closePos - Len(openTag) - 1)
+            If Not LooksLikeToolUseBody(inner) Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, closePos + Len(closeTag))
+        Loop
+        IsToolUseTag = (callsSeen > 0)
+    End Function
+
+    ' Whether the text between a <tool_use> wrapper's tags looks like an
+    ' actual call: it must open with <tool_name>IDENT</tool_name> (IDENT
+    ' being a bare identifier, same rule LooksLikeCallBody uses for a
+    ' Qwen-style bare function name), and after that closing tag there must
+    ' be either nothing at all (a no-argument call) or exactly one
+    ' <parameters>...</parameters> block running to the end -- never parsed
+    ' for real arguments, only shape-checked.
+    Private Function LooksLikeToolUseBody(ByVal inner As String) As Boolean
+        Dim nameOpen As String = "<tool_name>"
+        Dim nameClose As String = "</tool_name>"
+        If Left$(inner, Len(nameOpen)) <> nameOpen Then Exit Function
+        Dim nameClosePos As Long = InStr(inner, nameClose)
+        If nameClosePos = 0 Then Exit Function
+        Dim fname As String = Mid$(inner, Len(nameOpen) + 1, nameClosePos - Len(nameOpen) - 1)
+        If Len(fname) = 0 Then Exit Function
+        Dim firstCh As String = Left$(fname, 1)
+        If Not ((firstCh >= "a" And firstCh <= "z") Or firstCh = "_") Then Exit Function
+        Dim nameIndex As Long
+        For nameIndex = 2 To Len(fname)
+            Dim nameCh As String = Mid$(fname, nameIndex, 1)
+            If Not ((nameCh >= "a" And nameCh <= "z") Or (nameCh >= "0" And nameCh <= "9") Or nameCh = "_") Then Exit Function
+        Next
+        Dim remainder As String = Mid$(inner, nameClosePos + Len(nameClose))
+        If Len(remainder) = 0 Then
+            LooksLikeToolUseBody = True
+            Exit Function
+        End If
+        Dim paramsOpen As String = "<parameters>"
+        Dim paramsClose As String = "</parameters>"
+        If Left$(remainder, Len(paramsOpen)) <> paramsOpen Then Exit Function
+        If Right$(remainder, Len(paramsClose)) <> paramsClose Then Exit Function
+        LooksLikeToolUseBody = True
+    End Function
+
+    ' Scans every occurrence of each DSML opening marker in compact and
+    ' tests whether the suffix starting there fully parses as one or more
+    ' back-to-back DSML call blocks (IsDsmlTextToolCall, unchanged) running
+    ' exactly to the end of the text. Capped at 256 attempts per marker: a
+    ' pathological answer that repeats a marker-like substring hundreds of
+    ' times is not a real call and not worth scanning exhaustively.
+    Private Function EndsWithDsmlTextToolCall(ByVal compact As String) As Boolean
+        Dim markers(3) As String
+        markers(0) = "<|dsml|calls>"
+        markers(1) = "<|dsml|tool_calls>"
+        markers(2) = "<|dsml|function_calls>"
+        markers(3) = "<|dsml|invoke"
+        Dim m As Long
+        For m = 0 To 3
+            Dim marker As String = markers(m)
+            Dim pos As Long = 1
+            Dim guard As Long = 0
+            Do
+                pos = InStr(pos, compact, marker)
+                If pos = 0 Then Exit Do
+                guard = guard + 1
+                If guard > 256 Then Exit Do
+                If IsDsmlTextToolCall(Mid$(compact, pos)) Then
+                    EndsWithDsmlTextToolCall = True
+                    Exit Function
+                End If
+                pos = pos + 1
+            Loop
+        Next
+    End Function
+
+    ' Same suffix scan as EndsWithDsmlTextToolCall, for the <tool_call>-style
+    ' wrapper family (IsTaggedTextToolCall, unchanged).
+    Private Function EndsWithTaggedTextToolCall(ByVal compact As String) As Boolean
+        Dim markers(3) As String
+        markers(0) = "<tool_call>"
+        markers(1) = "<tool_calls>"
+        markers(2) = "<function_call>"
+        markers(3) = "<function_calls>"
+        Dim m As Long
+        For m = 0 To 3
+            Dim marker As String = markers(m)
+            Dim pos As Long = 1
+            Dim guard As Long = 0
+            Do
+                pos = InStr(pos, compact, marker)
+                If pos = 0 Then Exit Do
+                guard = guard + 1
+                If guard > 256 Then Exit Do
+                If IsTaggedTextToolCall(Mid$(compact, pos)) Then
+                    EndsWithTaggedTextToolCall = True
+                    Exit Function
+                End If
+                pos = pos + 1
+            Loop
+        Next
+    End Function
+
+    ' Same suffix scan as EndsWithDsmlTextToolCall, for the Llama
+    ' <function=name> wrapper (IsLlamaFunctionTag, unchanged).
+    Private Function EndsWithLlamaFunctionTag(ByVal compact As String) As Boolean
+        Dim marker As String = "<function="
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, marker)
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsLlamaFunctionTag(Mid$(compact, pos)) Then
+                EndsWithLlamaFunctionTag = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    ' Same suffix scan as EndsWithDsmlTextToolCall, for the Mistral bare
+    ' [TOOL_CALLS] marker (IsMistralToolCallsTag, unchanged).
+    Private Function EndsWithMistralToolCallsTag(ByVal compact As String) As Boolean
+        Dim marker As String = "[tool_calls]"
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, marker)
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsMistralToolCallsTag(Mid$(compact, pos)) Then
+                EndsWithMistralToolCallsTag = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    ' The DSML pseudo-tool-call markup: <|dsml|calls>, bare <|dsml|invoke...>,
+    ' or similar. See the header comment on IsTextToolCall for the general
+    ' anchoring/whitespace rules; this only differs in which wrapper/body it
+    ' recognises.
+    Private Function IsDsmlTextToolCall(ByVal compact As String) As Boolean
+        Dim wrapper As String
+        If Left$(compact, Len("<|dsml|calls>")) = "<|dsml|calls>" Then wrapper = "calls"
+        If Left$(compact, Len("<|dsml|tool_calls>")) = "<|dsml|tool_calls>" Then wrapper = "tool_calls"
+        If Left$(compact, Len("<|dsml|function_calls>")) = "<|dsml|function_calls>" Then wrapper = "function_calls"
+        If Len(wrapper) > 0 Then
+            Dim opening As String = "<|dsml|" & wrapper & ">"
+            Dim closing As String = "</|dsml|" & wrapper & ">"
+            If Right$(compact, Len(closing)) <> closing Then Exit Function
+            compact = Mid$(compact, Len(opening) + 1, Len(compact) - Len(opening) - Len(closing))
+        End If
+        Dim callsSeen As Long
+        Dim headerEnd As Long
+        Dim invokeEnd As Long
+        Dim invokeClose As String = "</|dsml|invoke>"
+        Do While Len(compact) > 0
+            ' The invoke header may carry its attributes in any order, so the
+            ' name is matched as an attribute, not as the first one.
+            If Left$(compact, Len("<|dsml|invoke")) <> "<|dsml|invoke" Then Exit Function
+            headerEnd = InStr(compact, ">")
+            invokeEnd = InStr(compact, invokeClose)
+            If headerEnd = 0 Or invokeEnd <= headerEnd Then Exit Function
+            Dim header As String = Mid$(compact, 1, headerEnd)
+            If InStr(header, "name=") = 0 Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, invokeEnd + Len(invokeClose))
+        Loop
+        IsDsmlTextToolCall = (callsSeen > 0)
+    End Function
+
+    ' The <tool_call>...</tool_call> pseudo-tool-call markup several
+    ' open-weight chat templates use (Qwen/Hermes-style), observed verbatim
+    ' from a real endpoint as e.g. <tool_call>read_form({"path":"form1.twin"})
+    ' </tool_call> -- a bare function-call expression, not the Hermes JSON
+    ' object {"name":..,"arguments":..} some of that family's OTHER models
+    ' use. Both inner shapes are accepted. <function_call>/<tool_calls>/
+    ' <function_calls> are accepted as the same family of wrapper spelling.
+    ' One or more such blocks, back to back, with nothing else in the text
+    ' (same anchoring rule as the DSML detector).
+    Private Function IsTaggedTextToolCall(ByVal compact As String) As Boolean
+        If Len(compact) = 0 Then Exit Function
+        Dim callsSeen As Long
+        Do While Len(compact) > 0
+            Dim tagName As String = ""
+            If Left$(compact, Len("<tool_call>")) = "<tool_call>" Then tagName = "tool_call"
+            If Left$(compact, Len("<tool_calls>")) = "<tool_calls>" Then tagName = "tool_calls"
+            If Left$(compact, Len("<function_call>")) = "<function_call>" Then tagName = "function_call"
+            If Left$(compact, Len("<function_calls>")) = "<function_calls>" Then tagName = "function_calls"
+            If Len(tagName) = 0 Then Exit Function
+            Dim openTag As String = "<" & tagName & ">"
+            Dim closeTag As String = "</" & tagName & ">"
+            Dim closePos As Long = InStr(compact, closeTag)
+            If closePos = 0 Then Exit Function
+            Dim inner As String = Mid$(compact, Len(openTag) + 1, closePos - Len(openTag) - 1)
+            If Not LooksLikeCallBody(inner) Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, closePos + Len(closeTag))
+        Loop
+        IsTaggedTextToolCall = (callsSeen > 0)
+    End Function
+
+    ' Whether the text between a <tool_call>-style wrapper's tags looks like
+    ' an actual call rather than arbitrary leaked prose: either a JSON object
+    ' naming "name" ({"name":"read_form","arguments":{...}}, the Hermes
+    ' shape), or a bare identifier(...) expression (the shape observed from
+    ' a real endpoint; see IsTaggedTextToolCall). Never parsed for real
+    ' arguments -- this only decides whether a protocol correction is owed.
+    Private Function LooksLikeCallBody(ByVal inner As String) As Boolean
+        If Len(inner) = 0 Then Exit Function
+        If Left$(inner, 1) = "{" And Right$(inner, 1) = "}" Then
+            LooksLikeCallBody = (InStr(inner, mJson.Q() & "name" & mJson.Q() & ":") > 0)
+            Exit Function
+        End If
+        Dim openParen As Long = InStr(inner, "(")
+        If openParen <= 1 Then Exit Function
+        If Right$(inner, 1) <> ")" Then Exit Function
+        Dim fname As String = Left$(inner, openParen - 1)
+        If Len(fname) = 0 Then Exit Function
+        Dim firstCh As String = Left$(fname, 1)
+        If Not ((firstCh >= "a" And firstCh <= "z") Or firstCh = "_") Then Exit Function
+        Dim nameIndex As Long
+        For nameIndex = 2 To Len(fname)
+            Dim nameCh As String = Mid$(fname, nameIndex, 1)
+            If Not ((nameCh >= "a" And nameCh <= "z") Or (nameCh >= "0" And nameCh <= "9") Or nameCh = "_") Then Exit Function
+        Next
+        LooksLikeCallBody = True
+    End Function
+
+    ' Llama 3.1+ / vLLM-served tool-call markup: <function=NAME>{json}</function>,
+    ' one or more back to back (the OPEN tag itself carries the name via "=",
+    ' unlike <tool_call> which carries it inside the JSON body). The JSON
+    ' body is never parsed for real arguments, only shape-checked exactly
+    ' like LooksLikeCallBody's object branch: this only decides whether a
+    ' protocol correction is owed.
+    Private Function IsLlamaFunctionTag(ByVal compact As String) As Boolean
+        If Len(compact) = 0 Then Exit Function
+        Dim callsSeen As Long
+        Do While Len(compact) > 0
+            If Left$(compact, Len("<function=")) <> "<function=" Then Exit Function
+            Dim closeAngle As Long = InStr(compact, ">")
+            If closeAngle = 0 Then Exit Function
+            Dim fname As String = Mid$(compact, Len("<function=") + 1, closeAngle - Len("<function=") - 1)
+            If Len(fname) = 0 Then Exit Function
+            Dim closeTag As String = "</function>"
+            Dim closePos As Long = InStr(closeAngle, compact, closeTag)
+            If closePos = 0 Then Exit Function
+            Dim inner As String = Mid$(compact, closeAngle + 1, closePos - closeAngle - 1)
+            If Not (Left$(inner, 1) = "{" And Right$(inner, 1) = "}") Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, closePos + Len(closeTag))
+        Loop
+        IsLlamaFunctionTag = (callsSeen > 0)
+    End Function
+
+    ' Mistral/Mixtral tool-call markup: a bare "[TOOL_CALLS]" marker (no
+    ' closing counterpart) immediately followed by a JSON array of call
+    ' objects, e.g. [TOOL_CALLS] [{"name":"get_weather","arguments":{...}}].
+    ' The array is bracket-balance-checked (never a real JSON parse, same
+    ' philosophy as the rest of this file) so a stray "]" inside a quoted
+    ' argument string cannot be mistaken for the array's own closing
+    ' bracket; it is deliberately a cheap structural check, not a decoder.
+    Private Function BalancedJsonBrackets(ByVal text As String) As Boolean
+        If Len(text) < 2 Then Exit Function
+        If Left$(text, 1) <> "[" Or Right$(text, 1) <> "]" Then Exit Function
+        Dim depth As Long
+        Dim inString As Boolean
+        Dim escaped As Boolean
+        Dim k As Long
+        For k = 1 To Len(text)
+            Dim ch As String = Mid$(text, k, 1)
+            If inString Then
+                If escaped Then
+                    escaped = False
+                ElseIf ch = "\" Then
+                    escaped = True
+                ElseIf ch = mJson.Q() Then
+                    inString = False
+                End If
+            Else
+                If ch = mJson.Q() Then
+                    inString = True
+                ElseIf ch = "[" Or ch = "{" Then
+                    depth = depth + 1
+                ElseIf ch = "]" Or ch = "}" Then
+                    depth = depth - 1
+                    If depth < 0 Then Exit Function
+                    If depth = 0 And k < Len(text) Then Exit Function
+                End If
+            End If
+        Next
+        BalancedJsonBrackets = (depth = 0 And Not inString)
+    End Function
+
+    Private Function IsMistralToolCallsTag(ByVal compact As String) As Boolean
+        Dim marker As String = "[tool_calls]"
+        If Left$(compact, Len(marker)) <> marker Then Exit Function
+        Dim body As String = Mid$(compact, Len(marker) + 1)
+        If Len(body) = 0 Then Exit Function
+        If InStr(body, mJson.Q() & "name" & mJson.Q() & ":") = 0 Then Exit Function
+        IsMistralToolCallsTag = BalancedJsonBrackets(body)
+    End Function
+
+    ' Scans every occurrence of "[" in compact and tests whether the suffix
+    ' starting there fully parses as a "pythonic" call-list (Llama-4 /
+    ' Llama-3.2 pythonic style): [fn(arg=val), fn2(), ...]. "[" is a common
+    ' character in ordinary prose and code, so this scan carries a higher
+    ' false-positive SURFACE than the other detectors' rarer markers -- the
+    ' strict shape check in IsPythonicCallList (every item must be a bare
+    ' identifier(...) call, nothing else) and the suffix-to-end-of-text
+    ' anchoring are what keep it safe in practice, same as every other
+    ' detector here.
+    Private Function EndsWithPythonicCallList(ByVal compact As String) As Boolean
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, "[")
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsPythonicCallList(Mid$(compact, pos)) Then
+                EndsWithPythonicCallList = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    ' The "pythonic" tool-call markup some Llama-4 / Llama-3.2 templates use:
+    ' a bracketed, comma-separated list of bare call expressions, with
+    ' nothing else in the brackets. Depth-aware comma splitting (counting
+    ' "(","[","{" vs ")","]","}") so a call's own nested parens/brackets are
+    ' never mistaken for the list's top-level separators; no real
+    ' expression parsing, each item is only shape-checked by
+    ' IsBareCallExpression.
+    Private Function IsPythonicCallList(ByVal compact As String) As Boolean
+        If Len(compact) < 2 Then Exit Function
+        If Left$(compact, 1) <> "[" Then Exit Function
+        If Right$(compact, 1) <> "]" Then Exit Function
+        Dim body As String = Mid$(compact, 2, Len(compact) - 2)
+        If Len(body) = 0 Then Exit Function
+        Dim depth As Long
+        Dim segStart As Long = 1
+        Dim itemCount As Long
+        Dim quoteCh As String = ""
+        Dim escaped As Boolean
+        Dim k As Long
+        For k = 1 To Len(body)
+            Dim ch As String = Mid$(body, k, 1)
+            If Len(quoteCh) > 0 Then
+                If escaped Then
+                    escaped = False
+                ElseIf ch = "\" Then
+                    escaped = True
+                ElseIf ch = quoteCh Then
+                    quoteCh = ""
+                End If
+            Else
+                If ch = mJson.Q() Or ch = "'" Then
+                    quoteCh = ch
+                ElseIf ch = "(" Or ch = "[" Or ch = "{" Then
+                    depth = depth + 1
+                ElseIf ch = ")" Or ch = "]" Or ch = "}" Then
+                    depth = depth - 1
+                    If depth < 0 Then Exit Function
+                ElseIf ch = "," And depth = 0 Then
+                    If Not IsBareCallExpression(Mid$(body, segStart, k - segStart)) Then Exit Function
+                    itemCount = itemCount + 1
+                    segStart = k + 1
+                End If
+            End If
+        Next
+        If Len(quoteCh) > 0 Then Exit Function
+        If Not IsBareCallExpression(Mid$(body, segStart, Len(body) - segStart + 1)) Then Exit Function
+        itemCount = itemCount + 1
+        If depth <> 0 Then Exit Function
+        IsPythonicCallList = (itemCount > 0)
+    End Function
+
+    ' A bare identifier(...) call expression shape, the same rule
+    ' LooksLikeCallBody uses for its own bare-call branch, factored out as
+    ' its own function so the pythonic list detector (which checks several
+    ' items, not one wrapped value) can reuse it without touching
+    ' LooksLikeCallBody itself.
+    Private Function IsBareCallExpression(ByVal expr As String) As Boolean
+        If Len(expr) = 0 Then Exit Function
+        Dim openParen As Long = InStr(expr, "(")
+        If openParen <= 1 Then Exit Function
+        If Right$(expr, 1) <> ")" Then Exit Function
+        Dim fname As String = Left$(expr, openParen - 1)
+        If Len(fname) = 0 Then Exit Function
+        Dim firstCh As String = Left$(fname, 1)
+        If Not ((firstCh >= "a" And firstCh <= "z") Or firstCh = "_") Then Exit Function
+        Dim nameIndex As Long
+        For nameIndex = 2 To Len(fname)
+            Dim nameCh As String = Mid$(fname, nameIndex, 1)
+            If Not ((nameCh >= "a" And nameCh <= "z") Or (nameCh >= "0" And nameCh <= "9") Or nameCh = "_") Then Exit Function
+        Next
+        Dim depth As Long
+        Dim quoteCh As String = ""
+        Dim escaped As Boolean
+        Dim k As Long
+        For k = openParen To Len(expr)
+            Dim ch As String = Mid$(expr, k, 1)
+            If Len(quoteCh) > 0 Then
+                If escaped Then
+                    escaped = False
+                ElseIf ch = "\" Then
+                    escaped = True
+                ElseIf ch = quoteCh Then
+                    quoteCh = ""
+                End If
+            Else
+                If ch = mJson.Q() Or ch = "'" Then
+                    quoteCh = ch
+                ElseIf ch = "(" Then
+                    depth = depth + 1
+                ElseIf ch = ")" Then
+                    depth = depth - 1
+                    If depth < 0 Then Exit Function
+                    If depth = 0 And k < Len(expr) Then Exit Function
+                End If
+            End If
+        Next
+        IsBareCallExpression = (depth = 0 And Len(quoteCh) = 0)
+    End Function
+
+    ' Scans every occurrence of "[" in compact and tests whether the suffix
+    ' starting there fully parses as a bare Salesforce xLAM/Hammer-style
+    ' tool-call array: [{"name":..,"arguments":{...}}, ...] -- with NO
+    ' distinguishing marker in front of it (unlike Mistral's "[TOOL_CALLS]"
+    ' prefix). This carries materially HIGHER false-positive risk than every
+    ' other detector in this file: an ordinary JSON array a model quotes as
+    ' documentation or an example could satisfy the same shape. Both "name":
+    ' and "arguments": are required (stricter than Mistral, which only
+    ' requires "name":) specifically to narrow this, but the residual risk
+    ' is real and is called out in the changelog rather than hidden.
+    Private Function EndsWithXlamToolArray(ByVal compact As String) As Boolean
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, "[")
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsXlamToolArray(Mid$(compact, pos)) Then
+                EndsWithXlamToolArray = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    Private Function IsXlamToolArray(ByVal compact As String) As Boolean
+        If Len(compact) < 2 Then Exit Function
+        If InStr(compact, mJson.Q() & "name" & mJson.Q() & ":") = 0 Then Exit Function
+        If InStr(compact, mJson.Q() & "arguments" & mJson.Q() & ":") = 0 Then Exit Function
+        IsXlamToolArray = BalancedJsonBrackets(compact)
+    End Function
+
+    ' Scans every occurrence of Gemma's opening marker and tests whether the
+    ' suffix starting there fully parses as one or more back-to-back Gemma
+    ' inline tool-call blocks. Gemma's own markers are asymmetric -- the
+    ' opening is "<|tool_call>" (pipe right after "<") and the closing is
+    ' "<tool_call|>" (pipe right before ">"), NOT a matching pair of the
+    ' usual <tag>/</tag> shape -- copied verbatim from the vendor source,
+    ' not a typo. The inner body shape (JSON object naming "name", or a
+    ' bare call expression) reuses LooksLikeCallBody unchanged.
+    Private Function EndsWithGemmaToolCall(ByVal compact As String) As Boolean
+        Dim marker As String = "<|tool_call>"
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, marker)
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsGemmaToolCall(Mid$(compact, pos)) Then
+                EndsWithGemmaToolCall = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    Private Function IsGemmaToolCall(ByVal compact As String) As Boolean
+        Dim openTag As String = "<|tool_call>"
+        Dim closeTag As String = "<tool_call|>"
+        Dim callsSeen As Long
+        Do While Len(compact) > 0
+            If Left$(compact, Len(openTag)) <> openTag Then Exit Function
+            Dim closePos As Long = InStr(compact, closeTag)
+            If closePos = 0 Then Exit Function
+            Dim inner As String = Mid$(compact, Len(openTag) + 1, closePos - Len(openTag) - 1)
+            If Not LooksLikeCallBody(inner) Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, closePos + Len(closeTag))
+        Loop
+        IsGemmaToolCall = (callsSeen > 0)
+    End Function
+
+    ' Scans every occurrence of "<tool_call>" and tests whether the suffix
+    ' starting there fully parses as one or more back-to-back Qwen3-Coder /
+    ' Nemotron-3-Nano / Step-3.5-Flash style calls: an outer <tool_call>
+    ' wraps a <function=NAME>...</function>, whose body is zero or more
+    ' <parameter=KEY>VALUE</parameter> blocks (not JSON) and nothing else.
+    ' This nests a Llama-style function-name tag one level deeper than
+    ' IsLlamaFunctionTag (which expects a flat JSON body, not per-parameter
+    ' children), so it is its own detector rather than a variant call.
+    Private Function EndsWithQwenCoderToolCall(ByVal compact As String) As Boolean
+        Dim marker As String = "<tool_call>"
+        Dim pos As Long = 1
+        Dim guard As Long = 0
+        Do
+            pos = InStr(pos, compact, marker)
+            If pos = 0 Then Exit Do
+            guard = guard + 1
+            If guard > 256 Then Exit Do
+            If IsQwenCoderToolCall(Mid$(compact, pos)) Then
+                EndsWithQwenCoderToolCall = True
+                Exit Function
+            End If
+            pos = pos + 1
+        Loop
+    End Function
+
+    Private Function IsQwenCoderToolCall(ByVal compact As String) As Boolean
+        Dim outerOpen As String = "<tool_call>"
+        Dim outerClose As String = "</tool_call>"
+        Dim callsSeen As Long
+        Do While Len(compact) > 0
+            If Left$(compact, Len(outerOpen)) <> outerOpen Then Exit Function
+            Dim outerClosePos As Long = InStr(compact, outerClose)
+            If outerClosePos = 0 Then Exit Function
+            Dim outerInner As String = Mid$(compact, Len(outerOpen) + 1, outerClosePos - Len(outerOpen) - 1)
+            If Not IsQwenCoderFunctionBody(outerInner) Then Exit Function
+            callsSeen = callsSeen + 1
+            compact = Mid$(compact, outerClosePos + Len(outerClose))
+        Loop
+        IsQwenCoderToolCall = (callsSeen > 0)
+    End Function
+
+    ' The content of one Qwen3-Coder-style <tool_call>...</tool_call>: must
+    ' open with <function=NAME> (NAME checked with the same identifier rule
+    ' LooksLikeCallBody/IsBareCallExpression use), then zero or more
+    ' <parameter=KEY>VALUE</parameter> blocks running EXACTLY to the
+    ' matching </function> (no trailing content after it inside the outer
+    ' tag), and nothing else. Parameter values are never inspected, only
+    ' the tag structure.
+    Private Function IsQwenCoderFunctionBody(ByVal outerInner As String) As Boolean
+        If Left$(outerInner, Len("<function=")) <> "<function=" Then Exit Function
+        Dim closeAngle As Long = InStr(outerInner, ">")
+        If closeAngle = 0 Then Exit Function
+        Dim fname As String = Mid$(outerInner, Len("<function=") + 1, closeAngle - Len("<function=") - 1)
+        If Len(fname) = 0 Then Exit Function
+        Dim firstCh As String = Left$(fname, 1)
+        If Not ((firstCh >= "a" And firstCh <= "z") Or firstCh = "_") Then Exit Function
+        Dim nameIndex As Long
+        For nameIndex = 2 To Len(fname)
+            Dim nameCh As String = Mid$(fname, nameIndex, 1)
+            If Not ((nameCh >= "a" And nameCh <= "z") Or (nameCh >= "0" And nameCh <= "9") Or nameCh = "_") Then Exit Function
+        Next
+        Dim functionClose As String = "</function>"
+        Dim functionClosePos As Long = InStr(outerInner, functionClose)
+        If functionClosePos = 0 Then Exit Function
+        If functionClosePos + Len(functionClose) - 1 <> Len(outerInner) Then Exit Function
+        Dim paramsBlob As String = Mid$(outerInner, closeAngle + 1, functionClosePos - closeAngle - 1)
+        Do While Len(paramsBlob) > 0
+            If Left$(paramsBlob, Len("<parameter=")) <> "<parameter=" Then Exit Function
+            Dim paramCloseAngle As Long = InStr(paramsBlob, ">")
+            If paramCloseAngle = 0 Then Exit Function
+            Dim pname As String = Mid$(paramsBlob, Len("<parameter=") + 1, paramCloseAngle - Len("<parameter=") - 1)
+            If Len(pname) = 0 Then Exit Function
+            Dim paramCloseTag As String = "</parameter>"
+            Dim paramClosePos As Long = InStr(paramsBlob, paramCloseTag)
+            If paramClosePos = 0 Then Exit Function
+            paramsBlob = Mid$(paramsBlob, paramClosePos + Len(paramCloseTag))
+        Loop
+        IsQwenCoderFunctionBody = True
+    End Function
+
+    ' The tool calls in the answer, or Nothing. Three shapes are read:
+    '   OpenAI     choices[0].message.tool_calls[*].function{name,arguments}
+    '   Anthropic  content[*].tool_use{id,name,input}
+    '   Gemini     candidates[0].content.parts[*].functionCall{name,args}
+    ' Nothing (rather than an empty collection) means the model answered
+    ' instead of asking for a tool.
+    Private Function ReadToolCalls(ByVal root As JsonValue, ByVal protocol As String) As Collection
+        If root Is Nothing Then Exit Function
+        Dim callArrayNode As JsonValue
+        Select Case protocol
+            Case "gemini": Set callArrayNode = mJson.At(root, "candidates[0].content.parts")
+            Case "openai-responses": Set callArrayNode = mJson.At(root, "output")
+            Case "anthropic", "claude": Set callArrayNode = mJson.At(root, "content")
+            Case Else: Set callArrayNode = mJson.At(root, "choices[0].message.tool_calls")
+        End Select
+        If callArrayNode Is Nothing Then Exit Function
+        If callArrayNode.Kind = "null" Then Exit Function
+        If callArrayNode.Kind <> "array" Then Err.Raise 5, , "structured call container must be an array"
+        Dim found As New Collection
+        Dim item As JsonValue
+        Dim index As Long
+        For Each item In callArrayNode.Items
+            index = index + 1
+            Dim parsedCall As AiToolCall
+            Set parsedCall = New AiToolCall
+            Dim args As JsonValue
+            Set args = Nothing
+            Dim recognized As Boolean
+            recognized = False
+            Select Case protocol
+                Case "gemini"
+                    Dim nativeCall As JsonValue
+                    Set nativeCall = mJson.At(item, "functionCall")
+                    recognized = Not (nativeCall Is Nothing)
+                    If recognized Then
+                        parsedCall.Name = mJson.AtText(item, "functionCall.name")
+                        parsedCall.Id = mJson.AtText(item, "functionCall.id")
+                        parsedCall.NativeId = (Len(parsedCall.Id) > 0)
+                        If Len(parsedCall.Id) = 0 Then parsedCall.Id = "call_" & CStr(index) & "_" & parsedCall.Name
+                        parsedCall.ThoughtSignature = mJson.AtText(item, "thoughtSignature")
+                        If Len(parsedCall.ThoughtSignature) = 0 Then parsedCall.ThoughtSignature = mJson.AtText(item, "thought_signature")
+                        If Len(parsedCall.ThoughtSignature) = 0 Then parsedCall.ThoughtSignature = mJson.AtText(item, "functionCall.thoughtSignature")
+                        Set args = mJson.At(item, "functionCall.args")
+                        If args Is Nothing Then
+                            parsedCall.Arguments = "{}"
+                        ElseIf args.Kind = "null" Then
+                            parsedCall.Arguments = "{}"
+                        Else
+                            parsedCall.Arguments = JsonToText(args)
+                        End If
+                    End If
+                Case "openai-responses"
+                    recognized = (mJson.AtText(item, "type") = "function_call")
+                    If recognized Then
+                        parsedCall.Name = mJson.AtText(item, "name")
+                        parsedCall.Id = mJson.AtText(item, "call_id")
+                        parsedCall.Arguments = mJson.AtText(item, "arguments")
+                        If Len(Trim$(parsedCall.Arguments)) = 0 Then parsedCall.Arguments = "{}"
+                    End If
+                Case "anthropic", "claude"
+                    recognized = (mJson.AtText(item, "type") = "tool_use")
+                    If recognized Then
+                        parsedCall.Name = mJson.AtText(item, "name")
+                        parsedCall.Id = mJson.AtText(item, "id")
+                        Set args = mJson.At(item, "input")
+                        If args Is Nothing Then
+                            parsedCall.Arguments = "{}"
+                        ElseIf args.Kind = "null" Then
+                            parsedCall.Arguments = "{}"
+                        Else
+                            parsedCall.Arguments = JsonToText(args)
+                        End If
+                    End If
+                Case Else
+                    recognized = True
+                    parsedCall.Name = mJson.AtText(item, "function.name")
+                    parsedCall.Id = mJson.AtText(item, "id")
+                    parsedCall.Arguments = mJson.AtText(item, "function.arguments")
+                    If Len(Trim$(parsedCall.Arguments)) = 0 Then parsedCall.Arguments = "{}"
+            End Select
+            If recognized Then
+                If Len(parsedCall.Name) = 0 Then Err.Raise 5, , "structured tool call missing name"
+                If Len(parsedCall.Id) = 0 Then Err.Raise 5, , "structured tool call missing id"
+                Dim previousCall As AiToolCall
+                For Each previousCall In found
+                    If previousCall.Id = parsedCall.Id Then Err.Raise 5, , "duplicate structured tool call id"
+                Next
+                Dim checked As JsonValue
+                Set checked = mJson.Parse(parsedCall.Arguments)
+                If checked Is Nothing Then Err.Raise 5, , "invalid structured function arguments"
+                If checked.Kind <> "object" Then Err.Raise 5, , "structured function arguments must be an object"
+                found.Add parsedCall
+            End If
+        Next
+        If found.Count > 0 Then Set ReadToolCalls = found
+    End Function
+
+    ' A JSON value back to its text, so the tools' own reader can take it.
+    ' Only objects and arrays need this: a string is already text.
+    Public Function JsonToText(ByVal node As JsonValue) As String
+        If node Is Nothing Then Exit Function
+        Select Case node.Kind
+            Case "object"
+                Dim parts As String = ""
+                Dim pair As JsonPair
+                For Each pair In node.Pairs
+                    If Len(parts) > 0 Then parts = parts & ", "
+                    parts = parts & mJson.Quote(pair.Key) & ": " & JsonToText(pair.Value)
+                Next
+                JsonToText = "{" & parts & "}"
+            Case "array"
+                Dim items As String = ""
+                Dim i As Long
+                For i = 1 To node.Items.Count
+                    If Len(items) > 0 Then items = items & ", "
+                    items = items & JsonToText(node.Items(i))
+                Next
+                JsonToText = "[" & items & "]"
+            Case "string"
+                JsonToText = mJson.Quote(node.Str)
+            Case "number"
+                JsonToText = mJson.Number(node.Num)
+            Case "bool"
+                If node.Flag Then JsonToText = "true" Else JsonToText = "false"
+            Case Else
+                JsonToText = "null"
+        End Select
+    End Function
+
+    ' True when the response is an Anthropic one, which has a content array
+    ' of parts at the top level, rather than an OpenAI one, which has
+    ' choices.
+    '
+    ' The member is looked for in the root's own pairs, and not through the
+    ' path reader: that reader looks for the name at every level, and an
+    ' OpenAI answer has a member called "content" inside its message, so
+    ' the reader would find that one and the answer would be read as an
+    ' Anthropic one.
+    Private Function HasContentArray(ByVal root As JsonValue) As Boolean
+        If root Is Nothing Then Exit Function
+        If root.Kind <> "object" Then Exit Function
+        Dim pair As JsonPair
+        For Each pair In root.Pairs
+            If pair.Key = "content" Then
+                If Not pair.Value Is Nothing Then
+                    HasContentArray = (pair.Value.Kind = "array")
+                End If
+                Exit Function
+            End If
+        Next
+    End Function
+
+    ' The failure split into its two parts: our own reading and the
+    ' server's own text. They are NEVER merged here -- the user-facing
+    ' caption joins them, so a short upstream text can never cut into our
+    ' wording.
+    Public Function DescribeFailure(ByVal status As Long, ByVal response As String, Optional ByVal endpoint As AiEndpoint = Nothing) As AiFailure
+        Dim parts As New AiFailure
+        parts.Status = status
+        parts.RequestFailed = True
+        ' Zero is a local failure, never an HTTP status returned by a server.
+        ' Post/GetJson already kept the WinHTTP error; do not parse it as JSON
+        ' and discard it, which used to hide connection failures as "HTTP 0".
+        If status = 0 Then
+            If (mTransportError And &HFFFF&) = ERROR_WINHTTP_TIMEOUT Then
+                parts.Own = "请求超时（" & TimeoutStageCaption(mTransportStage) & _
+                    "，超时设置 " & CStr(mTransportTimeoutSeconds) & " 秒；WinHTTP 12002）"
+                parts.RequestFailed = False
+                Set DescribeFailure = parts
+                Exit Function
+            End If
+            parts.Own = "connection failed before an HTTP response"
+            If Len(response) > 0 Then parts.Upstream = Left$(RedactEndpointSecrets(response, endpoint), 1000)
+            Set DescribeFailure = parts
+            Exit Function
+        End If
+        Dim detail As String = ""
+        Dim root As JsonValue = mJson.Parse(response)
+        If Not root Is Nothing Then
+            detail = mJson.AtAnyText(root, "error.message")
+            If Len(detail) = 0 Then detail = mJson.AtAnyText(root, "message")
+            If Len(detail) = 0 Then detail = mJson.AtAnyText(root, "error")
+        End If
+        parts.Upstream = RedactEndpointSecrets(detail, endpoint)
+        If status = 408 Then
+            parts.Own = "请求超时（HTTP 408：服务器未能及时接收或处理请求）"
+            parts.RequestFailed = False
+            Set DescribeFailure = parts
+            Exit Function
+        End If
+        If status = 504 Then
+            parts.Own = "上游请求超时（HTTP 504：网关等待模型响应超时）"
+            parts.RequestFailed = False
+            Set DescribeFailure = parts
+            Exit Function
+        End If
+        If IsExplicitServerTimeout(status, root) Then
+            parts.Own = "上游请求超时（服务端返回 HTTP " & CStr(status) & "）"
+            parts.RequestFailed = False
+            Set DescribeFailure = parts
+            Exit Function
+        End If
+        If status = 400 Then
+            parts.Own = "the server refused the request"
+        ElseIf status = 401 Then
+            parts.Own = "the API key was refused"
+        ElseIf status = 403 Then
+            parts.Own = "the API key is not allowed to do this"
+        ElseIf status = 404 Then
+            parts.Own = "the address was not found"
+        ElseIf status = 413 Then
+            parts.Own = "the request was too large"
+        ElseIf status = 429 Then
+            parts.Own = "the server is rate limiting (free-model global limit); wait a moment or switch to another endpoint"
+        ElseIf status >= 500 And status <= 599 Then
+            parts.Own = "the server failed"
+        Else
+            parts.Own = "the server answered with HTTP " & CStr(status)
+        End If
+        Set DescribeFailure = parts
+    End Function
+
+    ' The message for an HTTP error: the server's own text when it has one,
+    ' and a plain explanation otherwise.
+    Public Function DescribeError(ByVal status As Long, ByVal response As String, Optional ByVal endpoint As AiEndpoint = Nothing) As String
+        Dim parts As AiFailure = DescribeFailure(status, response, endpoint)
+        DescribeError = parts.Own
+        If Len(parts.Upstream) > 0 Then
+            DescribeError = parts.Own & ": " & parts.Upstream
+        End If
+    End Function
+
+    ' A timeout has its own caption, not a generic failure wrapped around it.
+    Public Function FailureCaption(ByVal errorText As String, Optional ByVal forStatus As Boolean = False) As String
+        If Left$(errorText, 4) = "请求超时" Or Left$(errorText, 6) = "上游请求超时" Then
+            FailureCaption = errorText
+        ElseIf forStatus Then
+            FailureCaption = "failed: " & errorText
+        Else
+            FailureCaption = "请求失败：" & errorText
+        End If
+    End Function
+
+    ' The full failure text for the answer bubble: our own reading on the
+    ' first line, the server's own text on the second, each labelled.
+    Public Function UserFailureText(ByVal parts As AiFailure) As String
+        If parts Is Nothing Then Exit Function
+        Dim head As String
+        If parts.RequestFailed Then
+            If parts.Status > 0 Then
+                head = "上游返回 HTTP " & CStr(parts.Status)
+            Else
+                head = "连接失败"
+            End If
+        Else
+            ' The request did not fail; the server answered with something the
+            ' add-in could not use. Saying "HTTP 200" here would read like a
+            ' success.
+            head = "上游返回了无法使用的响应"
+        End If
+        If Len(parts.Own) > 0 Then head = head & "：" & parts.Own
+        UserFailureText = head
+        If Len(parts.Upstream) > 0 Then
+            UserFailureText = UserFailureText & vbLf & "上游原文：" & parts.Upstream
+        End If
+    End Function
+
+    ' The short summary for the status line. It never repeats the upstream
+    ' text, so one failure is not printed twice in the pane.
+    Public Function StatusFailureText(ByVal parts As AiFailure) As String
+        If parts Is Nothing Then Exit Function
+        If Not parts.RequestFailed Then
+            If Left$(parts.Own, 4) = "请求超时" Or Left$(parts.Own, 6) = "上游请求超时" Then
+                ' A timeout keeps its kind, but not the seconds: the bubble
+                ' above carries the full caption with the timeout setting.
+                StatusFailureText = "请求超时"
+            Else
+                StatusFailureText = "响应无法使用"
+            End If
+            Exit Function
+        End If
+        If parts.Status > 0 Then
+            StatusFailureText = "请求失败（HTTP " & CStr(parts.Status) & "）"
+        Else
+            StatusFailureText = "请求失败"
+        End If
+    End Function
+
+    ' Only gateway/server failure responses can be classified from their
+    ' structured timeout code. A 401 mentioning a timeout setting is still 401.
+    Private Function IsExplicitServerTimeout(ByVal status As Long, ByVal root As JsonValue) As Boolean
+        If status <> 500 And status <> 502 And status <> 503 And status <> 524 Then Exit Function
+        If status = 524 Then
+            IsExplicitServerTimeout = True
+            Exit Function
+        End If
+        If root Is Nothing Then Exit Function
+        Dim code As String
+        code = LCase$(mJson.AtText(root, "error.code"))
+        If IsTimeoutCode(code) Then
+            IsExplicitServerTimeout = True
+            Exit Function
+        End If
+        code = LCase$(mJson.AtText(root, "error.type"))
+        IsExplicitServerTimeout = IsTimeoutCode(code)
+    End Function
+
+    Private Function IsTimeoutCode(ByVal code As String) As Boolean
+        Select Case code
+            Case "timeout", "request_timeout", "request_timed_out", "upstream_timeout", _
+                 "gateway_timeout", "deadline_exceeded", "etimedout"
+                IsTimeoutCode = True
+        End Select
+    End Function
+
+    Private Function TimeoutStageCaption(ByVal stage As String) As String
+        Select Case stage
+            Case "create", "open": TimeoutStageCaption = "建立连接"
+            Case "send", "status": TimeoutStageCaption = "等待响应"
+            Case "read response": TimeoutStageCaption = "读取响应"
+            Case Else: TimeoutStageCaption = "请求处理"
+        End Select
+    End Function
+
+    ' ---------------------------------------------------------------- HTTP
+
+    ' Sends the request and reads the response. Returns the HTTP status, or
+    ' 0 when the request could not be made at all.
+    '
+    ' Retries only transient statuses: 429 (rate limit) and 5xx (server).
+    ' A free model's "global limit" is shared by everyone, so a short
+    ' exponential backoff often gets the next request through; a 4xx like
+    ' 401/400 is a real error and is returned at once, never retried.
+    ' endpoint.MaxRetries is the retry count already shown in the settings.
+    Public Function Post(ByVal endpoint As AiEndpoint, ByVal body As String, _
+                         ByRef response As String) As Long
+        mTransportError = 0
+        mTransportStage = ""
+        mTransportTimeoutSeconds = 0
+        Dim payload() As Byte
+        payload = Utf8BytesOf(body)
+        Dim maxAttempts As Long = 1
+        If endpoint.MaxRetries > 0 Then maxAttempts = endpoint.MaxRetries + 1
+        If maxAttempts > 8 Then maxAttempts = 8
+
+        Dim attempt As Long
+        Dim status As Long
+        Dim delayMs As Long
+        Dim stage As String = "create"
+        delayMs = 2000
+        On Error GoTo Failed
+        For attempt = 1 To maxAttempts
+            Dim request As Object
+            stage = "create"
+            Set request = CreateObject("WinHttp.WinHttpRequest.5.1")
+            Dim timeoutSeconds As Long = 30
+            If endpoint.TimeoutMs > 0 Then timeoutSeconds = endpoint.TimeoutMs \ 1000
+            If timeoutSeconds < 1 Then timeoutSeconds = 1
+            mTransportTimeoutSeconds = timeoutSeconds
+            request.SetTimeouts timeoutSeconds * 1000, timeoutSeconds * 1000, _
+                timeoutSeconds * 1000, timeoutSeconds * 1000
+
+            stage = "open"
+            request.Open "POST", endpoint.RequestUrl(), False, False
+            request.SetRequestHeader "Content-Type", "application/json; charset=utf-8"
+            request.SetRequestHeader "Accept", "application/json"
+            Select Case LCase$(endpoint.Protocol)
+                Case "anthropic", "claude"
+                    request.SetRequestHeader "anthropic-version", "2023-06-01"
+                    If Len(endpoint.ApiKey) > 0 Then request.SetRequestHeader "x-api-key", endpoint.ApiKey
+                Case "gemini"
+                    ' The key travels in the query string of RequestUrl.
+                Case Else
+                    If Len(endpoint.ApiKey) > 0 Then request.SetRequestHeader "Authorization", "Bearer " & endpoint.ApiKey
+            End Select
+
+            stage = "send"
+            request.Send payload
+            stage = "status"
+            status = CLng(request.Status)
+            stage = "read response"
+            Dim raw() As Byte
+            raw = request.ResponseBody
+            stage = "decode response"
+            response = Utf8DecodeBytes(raw)
+            Set request = Nothing
+
+            ' Retry only 429 and 5xx, and only while attempts remain.
+            If status <> 429 And (status < 500 Or status > 599) Then Exit For
+            If attempt >= maxAttempts Then Exit For
+            Sleep delayMs
+            If delayMs < 16000 Then delayMs = delayMs * 2
+        Next
+        Post = status
+        Exit Function
+    Failed:
+        Dim errorNumber As Long
+        Dim errorText As String
+        errorNumber = Err.Number
+        errorText = Err.Description
+        mTransportError = errorNumber
+        mTransportStage = stage
+        Set request = Nothing
+        Post = 0
+        response = TransportFailure(endpoint, stage, errorNumber, errorText)
+    End Function
+
+    ' Preserve enough local evidence to distinguish WinHTTP send failures
+    ' from response-reading/decoding failures, without exposing endpoint keys.
+    ' Shared by every place that carries server/connection text toward the
+    ' user or into saved history: strips this endpoint's own API key and its
+    ' URLs (which can themselves embed a key as a query parameter on some
+    ' providers) out of arbitrary text. TransportFailure used this redaction
+    ' only for connection-stage failures; DescribeFailure/DescribeError/
+    ' ParseAnswer carried a successful-status or HTTP-error response body
+    ' straight through unredacted, so a server that echoed the request (a
+    ' misconfigured proxy, an error message quoting the Authorization header)
+    ' could still leak the key into the on-screen caption and into
+    ' TbAiHistory.json. Endpoint-less callers (none currently) get the text
+    ' back with only the line-ending normalisation applied.
+    Public Sub SetTransportDiagnostics(ByVal errNum As Long, ByVal stage As String, ByVal timeoutSeconds As Long)
+        mTransportError = errNum
+        mTransportStage = stage
+        mTransportTimeoutSeconds = timeoutSeconds
+    End Sub
+
+    Public Function RedactEndpointSecrets(ByVal text As String, Optional ByVal endpoint As AiEndpoint = Nothing) As String
+        Dim detail As String = text
+        If Not endpoint Is Nothing Then
+            Dim requestUrl As String = endpoint.RequestUrl()
+            If Len(requestUrl) > 0 Then detail = Replace$(detail, requestUrl, "[endpoint]")
+            Dim streamUrl As String = endpoint.StreamRequestUrl()
+            If Len(streamUrl) > 0 Then detail = Replace$(detail, streamUrl, "[endpoint]")
+            Dim listUrl As String = endpoint.ModelsUrl()
+            If Len(listUrl) > 0 Then detail = Replace$(detail, listUrl, "[endpoint]")
+            Dim trimmedBase As String = Trim$(endpoint.BaseUrl)
+            Do While Len(trimmedBase) > 1 And Right$(trimmedBase, 1) = "/"
+                trimmedBase = Left$(trimmedBase, Len(trimmedBase) - 1)
+            Loop
+            If Len(endpoint.BaseUrl) > 0 Then detail = Replace$(detail, endpoint.BaseUrl, "[endpoint]")
+            If Len(trimmedBase) > 0 And trimmedBase <> endpoint.BaseUrl Then detail = Replace$(detail, trimmedBase, "[endpoint]")
+            If Len(endpoint.ApiKey) > 0 Then detail = Replace$(detail, endpoint.ApiKey, "[redacted]")
+        End If
+        RedactEndpointSecrets = Replace$(Replace$(detail, vbCr, " "), vbLf, " ")
+    End Function
+
+    Public Function TransportFailure(ByVal endpoint As AiEndpoint, ByVal stage As String, _
+                                     ByVal errorNumber As Long, ByVal errorText As String) As String
+        Dim detail As String = RedactEndpointSecrets(errorText, endpoint)
+        TransportFailure = "request failed at " & stage & " (error " & CStr(errorNumber) & _
+            ", 0x" & Hex$(errorNumber) & "): " & Left$(detail, 800)
+    End Function
+
+    ' --------------------------------------------------------- model list
+
+    ' Why the last model-list fetch failed, or "" when it worked. The caller
+    ' shows this in the status line; an empty list can also mean a server
+    ' that returned no models, so the error is kept separately.
+    Private mModelsError As String
+    Private mModelsFailure As AiFailure
+
+    Public Function ModelsError() As String
+        ModelsError = mModelsError
+    End Function
+
+    ' The model-list failure, split the same way as the chat failure.
+    Public Function ModelsFailure() As AiFailure
+        Set ModelsFailure = mModelsFailure
+    End Function
+
+    ' Fetches the models the endpoint advertises and returns their ids, one
+    ' per line. An empty return means the request failed or the server sent
+    ' no recognisable list; ModelsError() says which.
+    Public Function ListModels(ByVal endpoint As AiEndpoint) As String
+        ListModels = ""
+        mModelsError = ""
+        Set mModelsFailure = Nothing
+        If endpoint Is Nothing Then
+            mModelsError = "there is no endpoint"
+            Exit Function
+        End If
+        On Error GoTo Failed
+        Dim response As String
+        Dim status As Long = GetJson(endpoint, endpoint.ModelsUrl(), response)
+        If status < 200 Or status >= 300 Then
+            Set mModelsFailure = DescribeFailure(status, response, endpoint)
+            mModelsError = DescribeError(status, response, endpoint)
+            Exit Function
+        End If
+        Dim root As JsonValue = mJson.Parse(response)
+        If root Is Nothing Then
+            mModelsError = "the server's model list was not JSON"
+            Exit Function
+        End If
+        ListModels = ParseModelIds(root, LCase$(endpoint.Protocol))
+        If Len(ListModels) = 0 Then mModelsError = "the server listed no models"
+        Exit Function
+    Failed:
+        mModelsError = "could not fetch models: " & Err.Description
+        ListModels = ""
+    End Function
+
+    ' WinHttpRequest.ResponseText decodes the UTF-8 body using the SYSTEM
+    ' ANSI codepage, so a non-ASCII byte pair like C2 B7 (U+00B7 MIDDLE DOT)
+    ' arrives as two characters "Â·" instead of one "·". Model ids contain
+    ' such dots, so the list came back mangled. Rebuild the original UTF-8
+    ' bytes (the ANSI characters ARE those bytes, one per character) and
+    ' decode them properly as UTF-8. Pure string work, no extra API.
+    ' A body that is all ASCII is returned unchanged.
+    ' Decodes a UTF-8 byte array to a string. Reading request.ResponseText
+    ' instead would decode the body with the SYSTEM ANSI codepage, so a
+    ' Chinese answer arrived mangled ("Â·" for U+00B7) and the repair pass
+    ' that tried to undo it overflowed on codepoints above 32767. Decoding
+    ' the raw bytes (request.ResponseBody), with the masks applied to Long
+    ' values, has neither problem.
+    Public Function Utf8DecodeBytes(ByRef data() As Byte) As String
+        Dim n As Long
+        On Error Resume Next
+        n = UBound(data) + 1
+        If Err.Number <> 0 Then n = 0
+        On Error GoTo 0
+        If n <= 0 Then Exit Function
+        Dim out As String
+        out = ""
+        Dim p As Long
+        p = 0
+        Dim b0 As Long
+        Dim b1 As Long
+        Dim b2 As Long
+        Dim b3 As Long
+        Dim cp As Long
+        Dim supp As Long
+        Do While p < n
+            b0 = CLng(data(p))
+            If b0 < 128 Then
+                cp = b0
+                p = p + 1
+            ElseIf b0 < 194 Then
+                ' A stray continuation byte or overlong lead byte: keep going.
+                cp = 63
+                p = p + 1
+            ElseIf b0 < 224 Then
+                If p + 1 < n Then
+                    b1 = CLng(data(p + 1))
+                    If (b1 And &HC0&) = &H80& Then
+                        cp = (b0 And 31) * 64 + (b1 And 63)
+                        p = p + 2
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            ElseIf b0 < 240 Then
+                If p + 2 < n Then
+                    b1 = CLng(data(p + 1))
+                    b2 = CLng(data(p + 2))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& Then
+                        cp = (b0 And 15) * 4096 + (b1 And 63) * 64 + (b2 And 63)
+                        If cp < &H800& Then cp = 63
+                        p = p + 3
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            ElseIf b0 < 245 Then
+                If p + 3 < n Then
+                    b1 = CLng(data(p + 1))
+                    b2 = CLng(data(p + 2))
+                    b3 = CLng(data(p + 3))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& And (b3 And &HC0&) = &H80& Then
+                        cp = (b0 And 7) * 262144 + (b1 And 63) * 4096 + (b2 And 63) * 64 + (b3 And 63)
+                        If cp < &H10000& Or cp > &H10FFFF& Then cp = 63
+                        p = p + 4
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            Else
+                cp = 63
+                p = p + 1
+            End If
+            If cp > 0 And cp <= 65535 Then
+                If cp >= &HD800& And cp <= &HDFFF& Then
+                    out = out & "?"
+                Else
+                    out = out & Utf16UnitChar(cp)
+                End If
+            ElseIf cp >= &H10000& And cp <= &H10FFFF& Then
+                supp = cp - &H10000&
+                out = out & Utf16UnitChar(&HD800& + (supp \ 1024)) & Utf16UnitChar(&HDC00& + (supp And 1023))
+            ElseIf cp > &H10FFFF& Then
+                out = out & "?"
+            End If
+        Loop
+        Utf8DecodeBytes = out
+    End Function
+
+    Public Function Utf16UnitChar(ByVal code As Long) As String
+        If code > 32767 Then code = code - 65536
+        Utf16UnitChar = ChrW$(code)
+    End Function
+
+    ' A GET with the same auth headers the chat request uses. The list call
+    ' is short and can run on the IDE thread, like StartRequest does.
+    '
+    ' Its timeout is the smaller of the endpoint's own and LIST_TIMEOUT_S:
+    ' a /models reply is a few hundred KB and arrives at once, so waiting the
+    ' endpoint's full chat timeout (often 120 s) only made a dead endpoint
+    ' look like a slow one.
+    Private Const LIST_TIMEOUT_S As Long = 15
+
+    Private Function GetJson(ByVal endpoint As AiEndpoint, ByVal url As String, _
+                             ByRef response As String) As Long
+        mTransportError = 0
+        mTransportStage = ""
+        mTransportTimeoutSeconds = 0
+        ' A model list is a diagnostic, synchronous, UI-blocking call (same
+        ' thread as the IDE itself; see the note above LIST_TIMEOUT_S).
+        ' Inheriting the chat endpoint's own retry budget (up to 8 attempts,
+        ' each up to the chat timeout, with doubling backoff) could freeze
+        ' the IDE for minutes on a flaky or rate-limited endpoint. Listing
+        ' models is cheap to retry by hand (click refresh again), so its own
+        ' budget here is deliberately small and fast-failing.
+        Dim maxAttempts As Long = 3
+        Dim attempt As Long
+        Dim status As Long
+        Dim delayMs As Long
+        delayMs = 1000
+        Dim timeoutSeconds As Long = LIST_TIMEOUT_S
+        If endpoint.TimeoutMs > 0 Then
+            Dim endpointSeconds As Long = endpoint.TimeoutMs \ 1000
+            If endpointSeconds > 0 And endpointSeconds < timeoutSeconds Then
+                timeoutSeconds = endpointSeconds
+            End If
+        End If
+        If timeoutSeconds < 1 Then timeoutSeconds = 1
+        Dim stage As String = "create"
+        On Error GoTo Failed
+        For attempt = 1 To maxAttempts
+            Dim request As Object
+            stage = "create"
+            Set request = CreateObject("WinHttp.WinHttpRequest.5.1")
+            mTransportTimeoutSeconds = timeoutSeconds
+            request.SetTimeouts timeoutSeconds * 1000, timeoutSeconds * 1000, _
+                timeoutSeconds * 1000, timeoutSeconds * 1000
+            stage = "open"
+            request.Open "GET", url, False, False
+            request.SetRequestHeader "Accept", "application/json"
+            Select Case LCase$(endpoint.Protocol)
+                Case "anthropic", "claude"
+                    request.SetRequestHeader "anthropic-version", "2023-06-01"
+                    If Len(endpoint.ApiKey) > 0 Then request.SetRequestHeader "x-api-key", endpoint.ApiKey
+                Case "gemini"
+                    ' The key is carried in ModelsUrl's query string.
+                Case Else
+                    If Len(endpoint.ApiKey) > 0 Then request.SetRequestHeader "Authorization", "Bearer " & endpoint.ApiKey
+            End Select
+            stage = "send"
+            request.Send
+            stage = "status"
+            status = CLng(request.Status)
+            stage = "read response"
+            Dim raw() As Byte
+            raw = request.ResponseBody
+            stage = "decode response"
+            response = Utf8DecodeBytes(raw)
+            Set request = Nothing
+            If status <> 429 And (status < 500 Or status > 599) Then Exit For
+            If attempt >= maxAttempts Then Exit For
+            Sleep delayMs
+            If delayMs < 16000 Then delayMs = delayMs * 2
+        Next
+        GetJson = status
+        Exit Function
+    Failed:
+        Dim errorNumber As Long
+        Dim errorText As String
+        errorNumber = Err.Number
+        errorText = Err.Description
+        mTransportError = errorNumber
+        mTransportStage = stage
+        Set request = Nothing
+        GetJson = 0
+        response = TransportFailure(endpoint, stage, errorNumber, errorText)
+    End Function
+
+    ' Reads the id of each model out of the three response shapes:
+    '   OpenAI / Anthropic : {"data":[{"id":"..."}]}
+    '   Gemini             : {"models":[{"name":"models/..."}]}
+    Private Function ParseModelIds(ByVal root As JsonValue, ByVal protocol As String) As String
+        If root Is Nothing Then Exit Function
+        If root.Kind <> "object" Then Exit Function
+        Dim result As String
+        Dim pair As JsonPair
+        For Each pair In root.Pairs
+            Dim keyMatch As Boolean
+            If protocol = "gemini" Then
+                keyMatch = (LCase$(pair.Key) = "models")
+            Else
+                keyMatch = (LCase$(pair.Key) = "data")
+            End If
+            If keyMatch And Not pair.Value Is Nothing Then
+                If pair.Value.Kind = "array" Then
+                    Dim item As JsonValue
+                    For Each item In pair.Value.Items
+                        Dim id As String = ModelIdOf(item, protocol)
+                        If Len(id) > 0 Then
+                            If Len(result) > 0 Then result = result & vbLf
+                            result = result & id
+                        End If
+                    Next
+                End If
+                Exit For
+            End If
+        Next
+        ParseModelIds = result
+    End Function
+
+    Private Function ModelIdOf(ByVal item As JsonValue, ByVal protocol As String) As String
+        If item Is Nothing Then Exit Function
+        If item.Kind <> "object" Then Exit Function
+        Dim pair As JsonPair
+        Dim wanted As String
+        If protocol = "gemini" Then wanted = "name" Else wanted = "id"
+        For Each pair In item.Pairs
+            If LCase$(pair.Key) = wanted Then
+                If Not pair.Value Is Nothing Then
+                    If pair.Value.Kind = "string" Then
+                        ModelIdOf = pair.Value.Str
+                        ' Gemini names models "models/gemini-..."; the API
+                        ' takes the short name after the prefix.
+                        If protocol = "gemini" And Left$(ModelIdOf, 7) = "models/" Then
+                            ModelIdOf = Mid$(ModelIdOf, 8)
+                        End If
+                    End If
+                End If
+                Exit Function
+            End If
+        Next
+    End Function
+
+End Module

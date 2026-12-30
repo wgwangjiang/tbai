@@ -1,0 +1,1038 @@
+' mI18n -- UI localization and user-extensible UTF-8 JSON language packs.
+'
+' Language configuration files live in the "language" folder beside TbAi.ini
+' (%APPDATA%\twinBASIC\language\<code>.json). Built-in packs (zh-CN, en-US,
+' zh-TW, ja-JP) are seeded on startup if missing without overwriting user edits,
+' and any custom *.json file placed in that folder is discovered automatically.
+
+Public Module mI18n
+
+    Private Const DEFAULT_LANG As String = "zh-CN"
+    Private Const ATTR_DIRECTORY As Long = &H10&
+
+    Private Declare PtrSafe Function GetFileAttributesW Lib "kernel32" (ByVal lpFileName As LongPtr) As Long
+    Private Declare PtrSafe Function CreateDirectoryW Lib "kernel32" (ByVal lpPathName As LongPtr, ByVal lpSecurityAttributes As LongPtr) As Long
+    Private Declare PtrSafe Function DeleteFileW Lib "kernel32" (ByVal lpFileName As LongPtr) As Long
+    Private Declare PtrSafe Function WideCharToMultiByte Lib "kernel32" ( _
+        ByVal CodePage As Long, ByVal dwFlags As Long, _
+        ByVal lpWideCharStr As LongPtr, ByVal cchWideChar As Long, _
+        ByVal lpMultiByteStr As LongPtr, ByVal cbMultiByte As Long, _
+        ByVal lpDefaultChar As LongPtr, ByVal lpUsedDefaultChar As LongPtr) As Long
+    Private Declare PtrSafe Function MultiByteToWideChar Lib "kernel32" ( _
+        ByVal CodePage As Long, ByVal dwFlags As Long, _
+        ByVal lpMultiByteStr As LongPtr, ByVal cbMultiByte As Long, _
+        ByVal lpWideCharStr As LongPtr, ByVal cchWideChar As Long) As Long
+
+    Private mCurrentCode As String
+    Private mCurrentName As String
+    Private mStrings As Collection
+    Private mFallbackStrings As Collection
+    Private mAllKeys As Collection
+
+    Public Function LanguageDir() As String
+        Dim ini As String = mConfig.IniPath()
+        Dim sep As Long = InStrRev(ini, "\")
+        If sep > 0 Then
+            LanguageDir = Left$(ini, sep - 1) & "\language"
+        Else
+            LanguageDir = "language"
+        End If
+    End Function
+
+    Public Function CurrentCode() As String
+        If Len(mCurrentCode) > 0 Then
+            CurrentCode = mCurrentCode
+        Else
+            CurrentCode = DEFAULT_LANG
+        End If
+    End Function
+
+    Public Function CurrentName() As String
+        If Len(mCurrentName) > 0 Then
+            CurrentName = mCurrentName
+        Else
+            CurrentName = CurrentCode()
+        End If
+    End Function
+
+    Private Function FileExists(ByVal path As String) As Boolean
+        On Error Resume Next
+        Dim attrs As Long = GetFileAttributesW(StrPtr(path))
+        FileExists = (attrs <> -1 And (attrs And ATTR_DIRECTORY) = 0)
+    End Function
+
+    Private Sub EnsureDir(ByVal folder As String)
+        Do While Len(folder) > 3 And Right$(folder, 1) = "\"
+            folder = Left$(folder, Len(folder) - 1)
+        Loop
+        If Len(folder) <= 3 Then Exit Sub
+        On Error GoTo Done
+        If GetFileAttributesW(StrPtr(folder)) <> -1 Then Exit Sub
+        Dim sep As Long = InStrRev(folder, "\")
+        If sep > 3 Then EnsureDir Left$(folder, sep - 1)
+        CreateDirectoryW StrPtr(folder), 0
+    Done:
+    End Sub
+
+    Private Function SafeLangCode(ByVal code As String) As String
+        Dim clean As String = Trim$(code)
+        If Len(clean) = 0 Or Len(clean) > 64 Then Exit Function
+        If InStr(clean, "\") > 0 Or InStr(clean, "/") > 0 Or InStr(clean, ":") > 0 Then Exit Function
+        If InStr(clean, "*") > 0 Or InStr(clean, "?") > 0 Or InStr(clean, Chr$(34)) > 0 Then Exit Function
+        If InStr(clean, "<") > 0 Or InStr(clean, ">") > 0 Or InStr(clean, "|") > 0 Then Exit Function
+        If InStr(clean, "..") > 0 Then Exit Function
+        SafeLangCode = clean
+    End Function
+
+    Private Function ReadUtf8File(ByVal path As String) As String
+        On Error GoTo Failed
+        Dim f As Integer = FreeFile
+        Open path For Binary Access Read As #f
+        Dim n As Long = LOF(f)
+        If n <= 0 Then
+            Close #f
+            Exit Function
+        End If
+        Dim bytes() As Byte
+        ReDim bytes(0 To n - 1)
+        Get #f, 1, bytes
+        Close #f
+        Dim startIdx As Long = 0
+        If n >= 3 Then
+            If bytes(0) = &HEF And bytes(1) = &HBB And bytes(2) = &HBF Then startIdx = 3
+        End If
+        Dim byteLen As Long = n - startIdx
+        If byteLen <= 0 Then Exit Function
+        Dim cch As Long = MultiByteToWideChar(65001, 0, VarPtr(bytes(startIdx)), byteLen, 0, 0)
+        If cch <= 0 Then Exit Function
+        Dim buf As String = String$(cch, vbNullChar)
+        MultiByteToWideChar 65001, 0, VarPtr(bytes(startIdx)), byteLen, StrPtr(buf), cch
+        ReadUtf8File = buf
+        Exit Function
+    Failed:
+        On Error Resume Next
+        Close #f
+        On Error GoTo 0
+    End Function
+
+    Private Sub WriteUtf8File(ByVal path As String, ByVal text As String)
+        On Error GoTo Failed
+        Dim size As Long = 0
+        Dim bytes() As Byte
+        If Len(text) > 0 Then
+            size = WideCharToMultiByte(65001, 0, StrPtr(text), Len(text), 0, 0, 0, 0)
+            If size > 0 Then
+                ReDim bytes(0 To size - 1)
+                WideCharToMultiByte 65001, 0, StrPtr(text), Len(text), VarPtr(bytes(0)), size, 0, 0
+            End If
+        End If
+        If GetFileAttributesW(StrPtr(path)) <> -1 Then DeleteFileW StrPtr(path)
+        Dim f As Integer = FreeFile
+        Open path For Binary Access Write As #f
+        If size > 0 Then Put #f, 1, bytes
+        Close #f
+        Exit Sub
+    Failed:
+        On Error Resume Next
+        Close #f
+        On Error GoTo 0
+    End Sub
+
+    Private Function TryColGet(ByVal col As Collection, ByVal key As String, ByRef outVal As String) As Boolean
+        If col Is Nothing Then Exit Function
+        If Len(key) = 0 Then Exit Function
+        On Error GoTo Missing
+        outVal = CStr(col(key))
+        TryColGet = True
+        Exit Function
+    Missing:
+        outVal = ""
+    End Function
+
+    Private Sub SetColEntry(ByVal col As Collection, ByVal key As String, ByVal value As String)
+        If col Is Nothing Or Len(key) = 0 Then Exit Sub
+        On Error Resume Next
+        col.Remove key
+        Err.Clear
+        col.Add value, key
+        If Not mAllKeys Is Nothing Then
+            mAllKeys.Add key, key
+            Err.Clear
+        End If
+        On Error GoTo 0
+    End Sub
+
+    Private Function ResolvePlaceholders(ByVal text As String) As String
+        If InStr(text, "{limit}") > 0 Then
+            ResolvePlaceholders = Replace$(text, "{limit}", CStr(mContext.DEFAULT_SOURCE_CHAR_LIMIT))
+        Else
+            ResolvePlaceholders = text
+        End If
+    End Function
+
+    Private Sub EnsureFallbackLoaded()
+        If mAllKeys Is Nothing Then Set mAllKeys = New Collection
+        If Not mFallbackStrings Is Nothing Then Exit Sub
+        Set mFallbackStrings = New Collection
+        Dim parsed As JsonValue = mJson.Parse(BuiltinPackJson(DEFAULT_LANG))
+        If parsed Is Nothing Then Exit Sub
+        If parsed.Kind <> "object" Or parsed.Pairs Is Nothing Then Exit Sub
+        Dim p As JsonPair
+        For Each p In parsed.Pairs
+            If Not p.Value Is Nothing Then
+                If p.Value.Kind = "string" Then SetColEntry mFallbackStrings, p.Key, p.Value.Str
+            End If
+        Next
+    End Sub
+
+    Public Sub Init(ByVal preferredCode As String)
+        EnsureFallbackLoaded
+        EnsureDefaultLanguageFiles
+        If Not LoadLanguage(preferredCode) Then
+            LoadLanguage DEFAULT_LANG
+        End If
+    End Sub
+
+    Public Sub EnsureDefaultLanguageFiles()
+        On Error GoTo Failed
+        Dim dirPath As String = LanguageDir()
+        EnsureDir dirPath
+        Dim codes(3) As String
+        codes(0) = "zh-CN"
+        codes(1) = "en-US"
+        codes(2) = "zh-TW"
+        codes(3) = "ja-JP"
+        Dim i As Long
+        For i = 0 To 3
+            Dim filePath As String = dirPath & "\" & codes(i) & ".json"
+            If Not FileExists(filePath) Then
+                WriteUtf8File filePath, BuiltinPackJson(codes(i))
+            Else
+                MergeMissingBuiltinKeys filePath, codes(i)
+            End If
+        Next
+        Exit Sub
+    Failed:
+    End Sub
+
+    Private Sub MergeMissingBuiltinKeys(ByVal filePath As String, ByVal code As String)
+        On Error GoTo Failed
+        Dim builtinJson As String = BuiltinPackJson(code)
+        If Len(builtinJson) = 0 Then Exit Sub
+        Dim builtinParsed As JsonValue = mJson.Parse(builtinJson)
+        If builtinParsed Is Nothing Then Exit Sub
+        If builtinParsed.Kind <> "object" Or builtinParsed.Pairs Is Nothing Then Exit Sub
+
+        Dim existingJson As String = ReadUtf8File(filePath)
+        If Len(Trim$(existingJson)) = 0 Then Exit Sub
+        Dim existingParsed As JsonValue = mJson.Parse(existingJson)
+        If existingParsed Is Nothing Then Exit Sub
+        If existingParsed.Kind <> "object" Or existingParsed.Pairs Is Nothing Then Exit Sub
+
+        Dim seen As Collection
+        Set seen = New Collection
+        Dim mergedPairs As Collection
+        Set mergedPairs = New Collection
+
+        Dim p As JsonPair
+        For Each p In existingParsed.Pairs
+            If Not p.Value Is Nothing Then
+                mergedPairs.Add p
+                On Error Resume Next
+                seen.Add "1", p.Key
+                Err.Clear
+                On Error GoTo Failed
+            End If
+        Next
+
+        Dim added As Long = 0
+        Dim dummy As String = ""
+        For Each p In builtinParsed.Pairs
+            If Not p.Value Is Nothing Then
+                If Not TryColGet(seen, p.Key, dummy) Then
+                    mergedPairs.Add p
+                    added = added + 1
+                End If
+            End If
+        Next
+        If added = 0 Then Exit Sub
+
+        Dim sb As String = "{" & vbLf
+        Dim idx As Long = 0
+        Dim total As Long = mergedPairs.Count
+        For Each p In mergedPairs
+            idx = idx + 1
+            Dim hasComma As Boolean = (idx < total)
+            If p.Value.Kind = "string" Then
+                sb = sb & PackEntry(p.Key, p.Value.Str, hasComma)
+            ElseIf p.Value.Kind = "number" Then
+                sb = sb & "  " & mJson.NumberField(p.Key, p.Value.Num)
+                If hasComma Then sb = sb & ","
+                sb = sb & vbLf
+            ElseIf p.Value.Kind = "bool" Then
+                sb = sb & "  " & mJson.BoolField(p.Key, p.Value.Flag)
+                If hasComma Then sb = sb & ","
+                sb = sb & vbLf
+            ElseIf p.Value.Kind = "null" Then
+                sb = sb & "  " & mJson.RawField(p.Key, "null")
+                If hasComma Then sb = sb & ","
+                sb = sb & vbLf
+            End If
+        Next
+        sb = sb & "}" & vbLf
+        WriteUtf8File filePath, sb
+    Failed:
+    End Sub
+
+    Public Function LoadLanguage(ByVal code As String) As Boolean
+        EnsureFallbackLoaded
+        Dim safeCode As String = SafeLangCode(code)
+        If Len(safeCode) = 0 Then safeCode = DEFAULT_LANG
+
+        Dim jsonText As String = ""
+        Dim filePath As String = LanguageDir() & "\" & safeCode & ".json"
+        If FileExists(filePath) Then
+            jsonText = ReadUtf8File(filePath)
+        End If
+        If Len(Trim$(jsonText)) = 0 Then
+            jsonText = BuiltinPackJson(safeCode)
+        End If
+
+        Dim parsed As JsonValue = mJson.Parse(jsonText)
+        Dim okObj As Boolean = False
+        If Not parsed Is Nothing Then
+            If parsed.Kind = "object" Then
+                If Not parsed.Pairs Is Nothing Then okObj = True
+            End If
+        End If
+        If Not okObj Then
+            Dim builtinFallback As String = BuiltinPackJson(safeCode)
+            If Len(builtinFallback) > 0 Then
+                Set parsed = mJson.Parse(builtinFallback)
+                If Not parsed Is Nothing Then
+                    If parsed.Kind = "object" Then
+                        If Not parsed.Pairs Is Nothing Then okObj = True
+                    End If
+                End If
+            End If
+        End If
+        If Not okObj Then
+            If safeCode <> DEFAULT_LANG Then Exit Function
+            Set parsed = mJson.Parse(BuiltinPackJson(DEFAULT_LANG))
+            If parsed Is Nothing Then Exit Function
+            If parsed.Kind <> "object" Then Exit Function
+            If parsed.Pairs Is Nothing Then Exit Function
+        End If
+
+        Set mStrings = New Collection
+        Dim codeOut As String = safeCode
+        Dim nameOut As String = safeCode
+        Dim p As JsonPair
+
+        Dim builtinSame As String = BuiltinPackJson(safeCode)
+        If Len(builtinSame) > 0 Then
+            Dim builtinParsed As JsonValue = mJson.Parse(builtinSame)
+            If Not builtinParsed Is Nothing Then
+                If builtinParsed.Kind = "object" And Not builtinParsed.Pairs Is Nothing Then
+                    For Each p In builtinParsed.Pairs
+                        If Not p.Value Is Nothing Then
+                            If p.Value.Kind = "string" Then
+                                If p.Key = "_code" And Len(Trim$(p.Value.Str)) > 0 Then
+                                    codeOut = Trim$(p.Value.Str)
+                                ElseIf p.Key = "_name" And Len(Trim$(p.Value.Str)) > 0 Then
+                                    nameOut = Trim$(p.Value.Str)
+                                Else
+                                    SetColEntry mStrings, p.Key, p.Value.Str
+                                End If
+                            End If
+                        End If
+                    Next
+                End If
+            End If
+        End If
+
+        For Each p In parsed.Pairs
+            If Not p.Value Is Nothing Then
+                If p.Value.Kind = "string" Then
+                    If p.Key = "_code" And Len(Trim$(p.Value.Str)) > 0 Then
+                        codeOut = Trim$(p.Value.Str)
+                    ElseIf p.Key = "_name" And Len(Trim$(p.Value.Str)) > 0 Then
+                        nameOut = Trim$(p.Value.Str)
+                    Else
+                        SetColEntry mStrings, p.Key, p.Value.Str
+                    End If
+                End If
+            End If
+        Next
+
+        mCurrentCode = safeCode
+        If Len(codeOut) > 0 And SafeLangCode(codeOut) = safeCode Then mCurrentCode = codeOut
+        mCurrentName = nameOut
+        LoadLanguage = True
+    End Function
+
+    Public Function T(ByVal key As String, Optional ByVal fallback As String = "") As String
+        EnsureFallbackLoaded
+        Dim v As String = ""
+        If TryColGet(mStrings, key, v) Then
+            If Len(v) > 0 Then
+                T = ResolvePlaceholders(v)
+                Exit Function
+            End If
+        End If
+        If TryColGet(mFallbackStrings, key, v) Then
+            If Len(v) > 0 Then
+                T = ResolvePlaceholders(v)
+                Exit Function
+            End If
+        End If
+        If Len(fallback) > 0 Then
+            T = ResolvePlaceholders(fallback)
+        Else
+            T = key
+        End If
+    End Function
+
+    Public Function PageI18nJson() As String
+        EnsureFallbackLoaded
+        Dim sb As String = "{"
+        Dim first As Boolean = True
+        Dim k As Variant
+        If Not mAllKeys Is Nothing Then
+            For Each k In mAllKeys
+                Dim keyStr As String = CStr(k)
+                If Left$(keyStr, 1) <> "_" Then
+                    If Not first Then sb = sb & ","
+                    first = False
+                    sb = sb & mJson.Field(keyStr, T(keyStr, ""))
+                End If
+            Next
+        End If
+        sb = sb & "}"
+        PageI18nJson = sb
+    End Function
+
+    Public Function AvailableLanguagesJson() As String
+        On Error GoTo Failed
+        Dim dirPath As String = LanguageDir()
+        Dim files As Collection
+        Set files = New Collection
+
+        Dim fname As String = Dir$(dirPath & "\*.json", vbNormal)
+        Do While Len(fname) > 0
+            files.Add fname
+            fname = Dir$()
+        Loop
+
+        Dim codes As Collection
+        Dim names As Collection
+        Dim orderList As Collection
+        Set codes = New Collection
+        Set names = New Collection
+        Set orderList = New Collection
+
+        Dim fItem As Variant
+        For Each fItem In files
+            Dim fn As String = CStr(fItem)
+            Dim stem As String = Left$(fn, Len(fn) - 5)
+            Dim safeCode As String = SafeLangCode(stem)
+            If Len(safeCode) > 0 Then
+                Dim dispName As String = safeCode
+                Dim txt As String = ReadUtf8File(dirPath & "\" & fn)
+                If Len(Trim$(txt)) > 0 Then
+                    Dim parsed As JsonValue = mJson.Parse(txt)
+                    If Not parsed Is Nothing Then
+                        If parsed.Kind = "object" Then
+                            Dim nm As String = Trim$(mJson.AtText(parsed, "_name"))
+                            If Len(nm) > 0 Then dispName = nm
+                        End If
+                    End If
+                End If
+                On Error Resume Next
+                codes.Add safeCode, LCase$(safeCode)
+                If Err.Number = 0 Then
+                    names.Add dispName, LCase$(safeCode)
+                    orderList.Add LCase$(safeCode)
+                End If
+                Err.Clear
+                On Error GoTo Failed
+            End If
+        Next
+
+        Dim builtins(3) As String
+        builtins(0) = "zh-CN"
+        builtins(1) = "en-US"
+        builtins(2) = "zh-TW"
+        builtins(3) = "ja-JP"
+
+        Dim used As Collection
+        Set used = New Collection
+        Dim out As String = "["
+        Dim first As Boolean = True
+        Dim curLower As String = LCase$(CurrentCode())
+
+        Dim i As Long
+        For i = 0 To 3
+            Dim bKey As String = LCase$(builtins(i))
+            Dim bCode As String = ""
+            Dim bName As String = ""
+            If TryColGet(codes, bKey, bCode) Then
+                TryColGet names, bKey, bName
+                If Not first Then out = out & ","
+                first = False
+                out = out & "{" & mJson.Field("code", bCode) & "," & mJson.Field("name", bName) & "," & mJson.BoolField("active", bKey = curLower) & "}"
+                On Error Resume Next
+                used.Add "1", bKey
+                Err.Clear
+                On Error GoTo Failed
+            End If
+        Next
+
+        Dim kItem As Variant
+        For Each kItem In orderList
+            Dim keyLower As String = CStr(kItem)
+            Dim marker As String = ""
+            If Not TryColGet(used, keyLower, marker) Then
+                Dim cVal As String = ""
+                Dim nVal As String = ""
+                TryColGet codes, keyLower, cVal
+                TryColGet names, keyLower, nVal
+                If Len(cVal) > 0 Then
+                    If Not first Then out = out & ","
+                    first = False
+                    out = out & "{" & mJson.Field("code", cVal) & "," & mJson.Field("name", nVal) & "," & mJson.BoolField("active", keyLower = curLower) & "}"
+                End If
+            End If
+        Next
+
+        out = out & "]"
+        AvailableLanguagesJson = out
+        Exit Function
+    Failed:
+        AvailableLanguagesJson = "[{" & mJson.Field("code", "zh-CN") & "," & mJson.Field("name", "简体中文") & "," & mJson.BoolField("active", True) & "}]"
+    End Function
+
+    Private Function PackEntry(ByVal key As String, ByVal value As String, Optional ByVal trailingComma As Boolean = True) As String
+        Dim s As String = "  " & mJson.Field(key, value)
+        If trailingComma Then s = s & ","
+        PackEntry = s & vbLf
+    End Function
+
+    Private Function BuiltinPackJson(ByVal code As String) As String
+        Select Case LCase$(Trim$(code))
+            Case "zh-cn": BuiltinPackJson = PackZhCn()
+            Case "en-us": BuiltinPackJson = PackEnUs()
+            Case "zh-tw": BuiltinPackJson = PackZhTw()
+            Case "ja-jp": BuiltinPackJson = PackJaJp()
+        End Select
+    End Function
+
+    Private Function PackZhCn() As String
+        Dim s As String = "{" & vbLf
+        s = s & PackEntry("_code", "zh-CN")
+        s = s & PackEntry("_name", "简体中文")
+        s = s & PackEntry("top.title", "AI ASSISTANT")
+        s = s & PackEntry("top.pin", "固定")
+        s = s & PackEntry("top.pinned", "已固定")
+        s = s & PackEntry("top.pinTip", "固定 AI 面板（隐藏关闭按钮，保留拖动与缩放）")
+        s = s & PackEntry("top.unpinTip", "取消固定 AI 面板（恢复关闭按钮）")
+        s = s & PackEntry("top.newChat", "新建对话")
+        s = s & PackEntry("top.history", "历史会话")
+        s = s & PackEntry("top.language", "语言")
+        s = s & PackEntry("top.settings", "设置")
+        s = s & PackEntry("lang.menuTitle", "界面语言")
+        s = s & PackEntry("lang.empty", "(未找到语言配置)")
+        s = s & PackEntry("lang.switched", "语言已切换为：")
+        s = s & PackEntry("welcome.title", "需要做点什么？")
+        s = s & PackEntry("sug.explain", "解释我选中的代码")
+        s = s & PackEntry("sug.fix", "帮我修复当前文件的问题")
+        s = s & PackEntry("sug.refactor", "重构这段代码")
+        s = s & PackEntry("sug.test", "为这段代码写测试")
+        s = s & PackEntry("sug.explainPrompt", "请解释我当前选中的代码。")
+        s = s & PackEntry("sug.fixPrompt", "请检查并修复当前文件中的问题。")
+        s = s & PackEntry("sug.refactorPrompt", "请重构我当前选中的代码。")
+        s = s & PackEntry("sug.testPrompt", "请为我当前选中的代码编写测试。")
+        s = s & PackEntry("chat.placeholder", "输入消息，Enter 发送，Shift/Ctrl+Enter 换行")
+        s = s & PackEntry("chat.attachTip", "附加当前文件")
+        s = s & PackEntry("chat.noEndpoint", "无端点")
+        s = s & PackEntry("chat.selectEndpoint", "选择端点")
+        s = s & PackEntry("chat.endpointTipPrefix", "端点 / 模型: ")
+        s = s & PackEntry("chat.unset", "(未设置)")
+        s = s & PackEntry("chat.thinkingTip", "思考强度")
+        s = s & PackEntry("chat.modeTip", "工作模式：手动 / 目标 / 计划 / 允许")
+        s = s & PackEntry("chat.undoAi", "撤销上一次 AI 修改")
+        s = s & PackEntry("chat.undoAiTip", "如果此文件此后未被修改，撤销上一次 AI 写入")
+        s = s & PackEntry("chat.cancelAuto", "停止自动修复")
+        s = s & PackEntry("chat.continueCompile", "继续修复")
+        s = s & PackEntry("chat.send", "发送")
+        s = s & PackEntry("chat.stopTask", "停止任务")
+        s = s & PackEntry("chat.insertMessage", "插入消息到当前任务")
+        s = s & PackEntry("chat.copied", "已复制")
+        s = s & PackEntry("chat.imagePreviewHint", "单击图片或按 Esc 关闭")
+        s = s & PackEntry("chat.stopBeforeAction", "请先停止当前任务再执行此操作。")
+        s = s & PackEntry("mode.manual", "手动")
+        s = s & PackEntry("mode.manualHint", "写入操作前请求批准")
+        s = s & PackEntry("mode.goal", "目标")
+        s = s & PackEntry("mode.goalHint", "创建并管理长期任务")
+        s = s & PackEntry("mode.plan", "计划")
+        s = s & PackEntry("mode.planHint", "先探索并提交计划，批准后执行")
+        s = s & PackEntry("mode.allow", "允许")
+        s = s & PackEntry("mode.allowHint", "写入和本机命令无需逐次批准")
+        s = s & PackEntry("think.off", "关闭")
+        s = s & PackEntry("think.low", "低")
+        s = s & PackEntry("think.medium", "中")
+        s = s & PackEntry("think.high", "高")
+        s = s & PackEntry("think.xhigh", "超高")
+        s = s & PackEntry("think.max", "最大")
+        s = s & PackEntry("think.ultra", "极限")
+        s = s & PackEntry("queue.title", "队列消息")
+        s = s & PackEntry("queue.subtitle", "待智能体完成当前工作后发送")
+        s = s & PackEntry("queue.expand", "展开队列")
+        s = s & PackEntry("queue.collapse", "折叠队列")
+        s = s & PackEntry("queue.sendNow", "立即发送到对话")
+        s = s & PackEntry("queue.edit", "修改")
+        s = s & PackEntry("queue.delete", "删除")
+        s = s & PackEntry("queue.saveEdit", "保存修改")
+        s = s & PackEntry("queue.cancelEdit", "取消修改")
+        s = s & PackEntry("queue.attachmentTag", " [附件×{n}]")
+        s = s & PackEntry("ctx.undo", "撤销")
+        s = s & PackEntry("ctx.redo", "重做")
+        s = s & PackEntry("ctx.cut", "剪切")
+        s = s & PackEntry("ctx.copy", "复制")
+        s = s & PackEntry("ctx.paste", "粘贴")
+        s = s & PackEntry("ctx.selectAll", "全选")
+        s = s & PackEntry("picker.modelFilter", "过滤模型...")
+        s = s & PackEntry("picker.noMatch", "(无匹配)")
+        s = s & PackEntry("picker.endpointFilter", "输入端点名筛选...")
+        s = s & PackEntry("picker.noEndpointMatch", "(无匹配端点)")
+        s = s & PackEntry("history.search", "搜索历史会话...")
+        s = s & PackEntry("history.tooMany", "(结果过多，请用搜索筛选)")
+        s = s & PackEntry("history.empty", "(暂无历史会话)")
+        s = s & PackEntry("settings.back", "返回对话")
+        s = s & PackEntry("settings.title", "AI 模型")
+        s = s & PackEntry("settings.keepOneTip", "需要保留最后一个端点！")
+        s = s & PackEntry("settings.newEndpoint", "新建端点")
+        s = s & PackEntry("settings.edit", "编辑")
+        s = s & PackEntry("settings.rename", "重命名")
+        s = s & PackEntry("settings.delete", "删除")
+        s = s & PackEntry("settings.editTitle", "编辑端点")
+        s = s & PackEntry("settings.close", "关闭")
+        s = s & PackEntry("settings.secConn", "连接")
+        s = s & PackEntry("settings.protocol", "接口协议")
+        s = s & PackEntry("settings.address", "接口地址")
+        s = s & PackEntry("settings.addressPlaceholder", "必填，例如 http://127.0.0.1:3425/v1")
+        s = s & PackEntry("settings.apiKey", "API 密钥")
+        s = s & PackEntry("settings.keepCurrentPlaceholder", "留空则保持原值")
+        s = s & PackEntry("settings.secModel", "模型")
+        s = s & PackEntry("settings.model", "模型")
+        s = s & PackEntry("settings.modelPlaceholder", "必填，输入或点 ▾ 选择模型")
+        s = s & PackEntry("settings.secRequest", "请求")
+        s = s & PackEntry("settings.retries", "重试次数")
+        s = s & PackEntry("settings.timeout", "超时（秒）")
+        s = s & PackEntry("settings.timeoutHint", "连接、发送和读取响应各阶段的超时上限；留空保持原值。")
+        s = s & PackEntry("settings.temperature", "温度（可选，高级）")
+        s = s & PackEntry("settings.temperaturePlaceholder", "留空使用模型默认值")
+        s = s & PackEntry("settings.temperatureHint", "留空不发送温度参数；0 也是显式设置，实际支持取决于模型。")
+        s = s & PackEntry("settings.context", "附带源码长度上限（字符）")
+        s = s & PackEntry("settings.contextPlaceholder", "留空使用默认 {limit} 字符")
+        s = s & PackEntry("settings.contextHint", "仅限制首次附带的源码；留空默认 {limit} 字符，不是模型上下文窗口，不限制 read_file 结果。")
+        s = s & PackEntry("settings.save", "保存")
+        s = s & PackEntry("settings.test", "测试连通性")
+        s = s & PackEntry("settings.renameTitle", "重命名端点")
+        s = s & PackEntry("settings.ok", "确定")
+        s = s & PackEntry("settings.cancel", "取消")
+        s = s & PackEntry("settings.deleteTitle", "删除端点")
+        s = s & PackEntry("settings.deleteConfirmPrefix", "确定要删除 ")
+        s = s & PackEntry("settings.deleteConfirmSuffix", " 吗？此操作不可撤销。")
+        s = s & PackEntry("config.keyDecryptFailed", "已保存的 API 密钥无法解密（{detail}），可能是在另一个 Windows 账户下保存的；请重新输入。")
+        s = s & PackEntry("config.keyEncryptFailed", "API 密钥本次未能加密保存（{detail}），已按原文保存。")
+        s = s & PackEntry("config.keyInvalidHex", "无效的加密数据编码")
+        s = s & PackEntry("config.keyInvalidLength", "解密后的密钥字节长度无效")
+        s = s & PackEntry("config.savePinFailed", "无法保存面板固定设置；固定状态未更改。")
+        s = s & PackEntry("config.saveLangFailed", "无法保存语言设置；语言未更改。", False)
+        s = s & "}" & vbLf
+        PackZhCn = s
+    End Function
+
+    Private Function PackEnUs() As String
+        Dim s As String = "{" & vbLf
+        s = s & PackEntry("_code", "en-US")
+        s = s & PackEntry("_name", "English")
+        s = s & PackEntry("top.title", "AI ASSISTANT")
+        s = s & PackEntry("top.pin", "Pin")
+        s = s & PackEntry("top.pinned", "Pinned")
+        s = s & PackEntry("top.pinTip", "Pin AI pane (hide close button, keep drag and resize)")
+        s = s & PackEntry("top.unpinTip", "Unpin AI pane (restore close button)")
+        s = s & PackEntry("top.newChat", "New chat")
+        s = s & PackEntry("top.history", "History")
+        s = s & PackEntry("top.language", "Language")
+        s = s & PackEntry("top.settings", "Settings")
+        s = s & PackEntry("lang.menuTitle", "Interface Language")
+        s = s & PackEntry("lang.empty", "(No language packs found)")
+        s = s & PackEntry("lang.switched", "Language switched to: ")
+        s = s & PackEntry("welcome.title", "How can I help?")
+        s = s & PackEntry("sug.explain", "Explain selected code")
+        s = s & PackEntry("sug.fix", "Fix issues in current file")
+        s = s & PackEntry("sug.refactor", "Refactor this code")
+        s = s & PackEntry("sug.test", "Write tests for this code")
+        s = s & PackEntry("sug.explainPrompt", "Explain the selected code.")
+        s = s & PackEntry("sug.fixPrompt", "Find and fix bugs in the current file.")
+        s = s & PackEntry("sug.refactorPrompt", "Refactor the selected code.")
+        s = s & PackEntry("sug.testPrompt", "Write tests for the selected code.")
+        s = s & PackEntry("chat.placeholder", "Type a message, Enter to send, Shift/Ctrl+Enter for newline")
+        s = s & PackEntry("chat.attachTip", "Attach the current file")
+        s = s & PackEntry("chat.noEndpoint", "No endpoint")
+        s = s & PackEntry("chat.selectEndpoint", "Select endpoint")
+        s = s & PackEntry("chat.endpointTipPrefix", "Endpoint / Model: ")
+        s = s & PackEntry("chat.unset", "(Unset)")
+        s = s & PackEntry("chat.thinkingTip", "Thinking effort")
+        s = s & PackEntry("chat.modeTip", "Work mode: Manual / Goal / Plan / Allow")
+        s = s & PackEntry("chat.undoAi", "Undo last AI edit")
+        s = s & PackEntry("chat.undoAiTip", "Undo the last AI write if this file has not changed since")
+        s = s & PackEntry("chat.cancelAuto", "Stop auto-fix")
+        s = s & PackEntry("chat.continueCompile", "Continue repair")
+        s = s & PackEntry("chat.send", "Send")
+        s = s & PackEntry("chat.stopTask", "Stop task")
+        s = s & PackEntry("chat.insertMessage", "Insert message into current task")
+        s = s & PackEntry("chat.copied", "Copied")
+        s = s & PackEntry("chat.imagePreviewHint", "Click image or press Esc to close")
+        s = s & PackEntry("chat.stopBeforeAction", "Please stop the current task before running this action.")
+        s = s & PackEntry("mode.manual", "Manual")
+        s = s & PackEntry("mode.manualHint", "Ask for approval before write operations")
+        s = s & PackEntry("mode.goal", "Goal")
+        s = s & PackEntry("mode.goalHint", "Create and manage long-running tasks")
+        s = s & PackEntry("mode.plan", "Plan")
+        s = s & PackEntry("mode.planHint", "Explore and submit a plan before executing")
+        s = s & PackEntry("mode.allow", "Allow")
+        s = s & PackEntry("mode.allowHint", "Allow writes and local commands without prompting")
+        s = s & PackEntry("think.off", "Off")
+        s = s & PackEntry("think.low", "Low")
+        s = s & PackEntry("think.medium", "Medium")
+        s = s & PackEntry("think.high", "High")
+        s = s & PackEntry("think.xhigh", "X-High")
+        s = s & PackEntry("think.max", "Max")
+        s = s & PackEntry("think.ultra", "Ultra")
+        s = s & PackEntry("queue.title", "Queued messages")
+        s = s & PackEntry("queue.subtitle", "Will be sent after the agent finishes current work")
+        s = s & PackEntry("queue.expand", "Expand queue")
+        s = s & PackEntry("queue.collapse", "Collapse queue")
+        s = s & PackEntry("queue.sendNow", "Send to chat now")
+        s = s & PackEntry("queue.edit", "Edit")
+        s = s & PackEntry("queue.delete", "Delete")
+        s = s & PackEntry("queue.saveEdit", "Save changes")
+        s = s & PackEntry("queue.cancelEdit", "Cancel changes")
+        s = s & PackEntry("queue.attachmentTag", " [Att x{n}]")
+        s = s & PackEntry("ctx.undo", "Undo")
+        s = s & PackEntry("ctx.redo", "Redo")
+        s = s & PackEntry("ctx.cut", "Cut")
+        s = s & PackEntry("ctx.copy", "Copy")
+        s = s & PackEntry("ctx.paste", "Paste")
+        s = s & PackEntry("ctx.selectAll", "Select all")
+        s = s & PackEntry("picker.modelFilter", "Filter models...")
+        s = s & PackEntry("picker.noMatch", "(No matches)")
+        s = s & PackEntry("picker.endpointFilter", "Filter endpoints...")
+        s = s & PackEntry("picker.noEndpointMatch", "(No matching endpoints)")
+        s = s & PackEntry("history.search", "Search history...")
+        s = s & PackEntry("history.tooMany", "(Too many results, please filter)")
+        s = s & PackEntry("history.empty", "(No conversation history)")
+        s = s & PackEntry("settings.back", "Back to chat")
+        s = s & PackEntry("settings.title", "AI Models")
+        s = s & PackEntry("settings.keepOneTip", "At least one endpoint must be kept!")
+        s = s & PackEntry("settings.newEndpoint", "New Endpoint")
+        s = s & PackEntry("settings.edit", "Edit")
+        s = s & PackEntry("settings.rename", "Rename")
+        s = s & PackEntry("settings.delete", "Delete")
+        s = s & PackEntry("settings.editTitle", "Edit Endpoint")
+        s = s & PackEntry("settings.close", "Close")
+        s = s & PackEntry("settings.secConn", "Connection")
+        s = s & PackEntry("settings.protocol", "Protocol")
+        s = s & PackEntry("settings.address", "Base URL")
+        s = s & PackEntry("settings.addressPlaceholder", "Required, e.g. http://127.0.0.1:3425/v1")
+        s = s & PackEntry("settings.apiKey", "API Key")
+        s = s & PackEntry("settings.keepCurrentPlaceholder", "Leave blank to keep existing")
+        s = s & PackEntry("settings.secModel", "Model")
+        s = s & PackEntry("settings.model", "Model")
+        s = s & PackEntry("settings.modelPlaceholder", "Required, enter or click ▾ to choose")
+        s = s & PackEntry("settings.secRequest", "Request")
+        s = s & PackEntry("settings.retries", "Retries")
+        s = s & PackEntry("settings.timeout", "Timeout (s)")
+        s = s & PackEntry("settings.timeoutHint", "Per-phase timeout for connect, send and read; leave blank to keep.")
+        s = s & PackEntry("settings.temperature", "Temperature (optional, advanced)")
+        s = s & PackEntry("settings.temperaturePlaceholder", "Leave blank for model default")
+        s = s & PackEntry("settings.temperatureHint", "Omitted when blank; 0 is sent explicitly if supported by model.")
+        s = s & PackEntry("settings.context", "Source attachment limit (chars)")
+        s = s & PackEntry("settings.contextPlaceholder", "Leave blank for default {limit} chars")
+        s = s & PackEntry("settings.contextHint", "Limits initial attached source only (default {limit}); does not limit model window or read_file.")
+        s = s & PackEntry("settings.save", "Save")
+        s = s & PackEntry("settings.test", "Test Connection")
+        s = s & PackEntry("settings.renameTitle", "Rename Endpoint")
+        s = s & PackEntry("settings.ok", "OK")
+        s = s & PackEntry("settings.cancel", "Cancel")
+        s = s & PackEntry("settings.deleteTitle", "Delete Endpoint")
+        s = s & PackEntry("settings.deleteConfirmPrefix", "Are you sure you want to delete ")
+        s = s & PackEntry("settings.deleteConfirmSuffix", "? This action cannot be undone.")
+        s = s & PackEntry("config.keyDecryptFailed", "Saved API key could not be decrypted ({detail}); it may have been saved under another Windows account. Please re-enter it.")
+        s = s & PackEntry("config.keyEncryptFailed", "API key could not be encrypted this time ({detail}); it was saved as plain text.")
+        s = s & PackEntry("config.keyInvalidHex", "invalid encrypted key encoding")
+        s = s & PackEntry("config.keyInvalidLength", "invalid decrypted key byte length")
+        s = s & PackEntry("config.savePinFailed", "Could not save pane pin preference; pin state unchanged.")
+        s = s & PackEntry("config.saveLangFailed", "Could not save language setting; language unchanged.", False)
+        s = s & "}" & vbLf
+        PackEnUs = s
+    End Function
+
+    Private Function PackZhTw() As String
+        Dim s As String = "{" & vbLf
+        s = s & PackEntry("_code", "zh-TW")
+        s = s & PackEntry("_name", "繁體中文")
+        s = s & PackEntry("top.title", "AI ASSISTANT")
+        s = s & PackEntry("top.pin", "固定")
+        s = s & PackEntry("top.pinned", "已固定")
+        s = s & PackEntry("top.pinTip", "固定 AI 面板（隱藏關閉按鈕，保留拖曳與縮放）")
+        s = s & PackEntry("top.unpinTip", "取消固定 AI 面板（恢復關閉按鈕）")
+        s = s & PackEntry("top.newChat", "新增對話")
+        s = s & PackEntry("top.history", "歷史會話")
+        s = s & PackEntry("top.language", "語言")
+        s = s & PackEntry("top.settings", "設定")
+        s = s & PackEntry("lang.menuTitle", "介面語言")
+        s = s & PackEntry("lang.empty", "(未找到語言設定)")
+        s = s & PackEntry("lang.switched", "語言已切換為：")
+        s = s & PackEntry("welcome.title", "需要做點什麼？")
+        s = s & PackEntry("sug.explain", "解釋我選取的程式碼")
+        s = s & PackEntry("sug.fix", "幫我修復目前檔案的問題")
+        s = s & PackEntry("sug.refactor", "重構這段程式碼")
+        s = s & PackEntry("sug.test", "為這段程式碼撰寫測試")
+        s = s & PackEntry("sug.explainPrompt", "請解釋我目前選取的程式碼。")
+        s = s & PackEntry("sug.fixPrompt", "請檢查並修復目前檔案中的問題。")
+        s = s & PackEntry("sug.refactorPrompt", "請重構我目前選取的程式碼。")
+        s = s & PackEntry("sug.testPrompt", "請為我目前選取的程式碼撰寫測試。")
+        s = s & PackEntry("chat.placeholder", "輸入訊息，Enter 發送，Shift/Ctrl+Enter 換行")
+        s = s & PackEntry("chat.attachTip", "附加目前檔案")
+        s = s & PackEntry("chat.noEndpoint", "無端點")
+        s = s & PackEntry("chat.selectEndpoint", "選擇端點")
+        s = s & PackEntry("chat.endpointTipPrefix", "端點 / 模型: ")
+        s = s & PackEntry("chat.unset", "(未設定)")
+        s = s & PackEntry("chat.thinkingTip", "思考強度")
+        s = s & PackEntry("chat.modeTip", "工作模式：手動 / 目標 / 計畫 / 允許")
+        s = s & PackEntry("chat.undoAi", "復原上一次 AI 修改")
+        s = s & PackEntry("chat.undoAiTip", "如果此檔案此後未被修改，復原上一次 AI 寫入")
+        s = s & PackEntry("chat.cancelAuto", "停止自動修復")
+        s = s & PackEntry("chat.continueCompile", "繼續修復")
+        s = s & PackEntry("chat.send", "發送")
+        s = s & PackEntry("chat.stopTask", "停止任務")
+        s = s & PackEntry("chat.insertMessage", "插入訊息到目前任務")
+        s = s & PackEntry("chat.copied", "已複製")
+        s = s & PackEntry("chat.imagePreviewHint", "單擊圖片或按 Esc 關閉")
+        s = s & PackEntry("chat.stopBeforeAction", "請先停止目前任務再執行此操作。")
+        s = s & PackEntry("mode.manual", "手動")
+        s = s & PackEntry("mode.manualHint", "寫入操作前請求核准")
+        s = s & PackEntry("mode.goal", "目標")
+        s = s & PackEntry("mode.goalHint", "建立並管理長期任務")
+        s = s & PackEntry("mode.plan", "計畫")
+        s = s & PackEntry("mode.planHint", "先探索並提交計畫，核准後執行")
+        s = s & PackEntry("mode.allow", "允許")
+        s = s & PackEntry("mode.allowHint", "寫入與本機命令無需逐次核准")
+        s = s & PackEntry("think.off", "關閉")
+        s = s & PackEntry("think.low", "低")
+        s = s & PackEntry("think.medium", "中")
+        s = s & PackEntry("think.high", "高")
+        s = s & PackEntry("think.xhigh", "超高")
+        s = s & PackEntry("think.max", "最大")
+        s = s & PackEntry("think.ultra", "極限")
+        s = s & PackEntry("queue.title", "佇列訊息")
+        s = s & PackEntry("queue.subtitle", "待代理完成目前工作後發送")
+        s = s & PackEntry("queue.expand", "展開佇列")
+        s = s & PackEntry("queue.collapse", "折疊佇列")
+        s = s & PackEntry("queue.sendNow", "立即發送到對話")
+        s = s & PackEntry("queue.edit", "修改")
+        s = s & PackEntry("queue.delete", "刪除")
+        s = s & PackEntry("queue.saveEdit", "儲存修改")
+        s = s & PackEntry("queue.cancelEdit", "取消修改")
+        s = s & PackEntry("queue.attachmentTag", " [附件×{n}]")
+        s = s & PackEntry("ctx.undo", "復原")
+        s = s & PackEntry("ctx.redo", "重做")
+        s = s & PackEntry("ctx.cut", "剪下")
+        s = s & PackEntry("ctx.copy", "複製")
+        s = s & PackEntry("ctx.paste", "貼上")
+        s = s & PackEntry("ctx.selectAll", "全選")
+        s = s & PackEntry("picker.modelFilter", "篩選模型...")
+        s = s & PackEntry("picker.noMatch", "(無符合項目)")
+        s = s & PackEntry("picker.endpointFilter", "輸入端點名稱篩選...")
+        s = s & PackEntry("picker.noEndpointMatch", "(無符合端點)")
+        s = s & PackEntry("history.search", "搜尋歷史會話...")
+        s = s & PackEntry("history.tooMany", "(結果過多，請使用搜尋篩選)")
+        s = s & PackEntry("history.empty", "(暫無歷史會話)")
+        s = s & PackEntry("settings.back", "返回對話")
+        s = s & PackEntry("settings.title", "AI 模型")
+        s = s & PackEntry("settings.keepOneTip", "需要保留最後一個端點！")
+        s = s & PackEntry("settings.newEndpoint", "新增端點")
+        s = s & PackEntry("settings.edit", "編輯")
+        s = s & PackEntry("settings.rename", "重新命名")
+        s = s & PackEntry("settings.delete", "刪除")
+        s = s & PackEntry("settings.editTitle", "編輯端點")
+        s = s & PackEntry("settings.close", "關閉")
+        s = s & PackEntry("settings.secConn", "連線")
+        s = s & PackEntry("settings.protocol", "介面協定")
+        s = s & PackEntry("settings.address", "介面位址")
+        s = s & PackEntry("settings.addressPlaceholder", "必填，例如 http://127.0.0.1:3425/v1")
+        s = s & PackEntry("settings.apiKey", "API 金鑰")
+        s = s & PackEntry("settings.keepCurrentPlaceholder", "留空則保持原值")
+        s = s & PackEntry("settings.secModel", "模型")
+        s = s & PackEntry("settings.model", "模型")
+        s = s & PackEntry("settings.modelPlaceholder", "必填，輸入或點 ▾ 選擇模型")
+        s = s & PackEntry("settings.secRequest", "請求")
+        s = s & PackEntry("settings.retries", "重試次數")
+        s = s & PackEntry("settings.timeout", "逾時（秒）")
+        s = s & PackEntry("settings.timeoutHint", "連線、傳送和讀取回應各階段的逾時上限；留空保持原值。")
+        s = s & PackEntry("settings.temperature", "溫度（選填，進階）")
+        s = s & PackEntry("settings.temperaturePlaceholder", "留空使用模型預設值")
+        s = s & PackEntry("settings.temperatureHint", "留空不傳送溫度參數；0 也是明確設定，實際支援視模型而定。")
+        s = s & PackEntry("settings.context", "附帶原始碼長度上限（字元）")
+        s = s & PackEntry("settings.contextPlaceholder", "留空使用預設 {limit} 字元")
+        s = s & PackEntry("settings.contextHint", "僅限制首次附帶的原始碼；留空預設 {limit} 字元，非模型上下文視窗，不限制 read_file 結果。")
+        s = s & PackEntry("settings.save", "儲存")
+        s = s & PackEntry("settings.test", "測試連線")
+        s = s & PackEntry("settings.renameTitle", "重新命名端點")
+        s = s & PackEntry("settings.ok", "確定")
+        s = s & PackEntry("settings.cancel", "取消")
+        s = s & PackEntry("settings.deleteTitle", "刪除端點")
+        s = s & PackEntry("settings.deleteConfirmPrefix", "確定要刪除 ")
+        s = s & PackEntry("settings.deleteConfirmSuffix", " 嗎？此操作無法復原。")
+        s = s & PackEntry("config.keyDecryptFailed", "已儲存的 API 金鑰無法解密（{detail}），可能是在另一個 Windows 帳戶下儲存的；請重新輸入。")
+        s = s & PackEntry("config.keyEncryptFailed", "API 金鑰本次未能加密儲存（{detail}），已按原文儲存。")
+        s = s & PackEntry("config.keyInvalidHex", "無效的加密資料編碼")
+        s = s & PackEntry("config.keyInvalidLength", "解密後的金鑰位元組長度無效")
+        s = s & PackEntry("config.savePinFailed", "無法儲存面板固定設定；固定狀態未變更。")
+        s = s & PackEntry("config.saveLangFailed", "無法儲存語言設定；語言未變更。", False)
+        s = s & "}" & vbLf
+        PackZhTw = s
+    End Function
+
+    Private Function PackJaJp() As String
+        Dim s As String = "{" & vbLf
+        s = s & PackEntry("_code", "ja-JP")
+        s = s & PackEntry("_name", "日本語")
+        s = s & PackEntry("top.title", "AI ASSISTANT")
+        s = s & PackEntry("top.pin", "固定")
+        s = s & PackEntry("top.pinned", "固定済み")
+        s = s & PackEntry("top.pinTip", "AI パネルを固定（閉じるボタンを隠し、移動・サイズ変更は維持）")
+        s = s & PackEntry("top.unpinTip", "AI パネルの固定を解除（閉じるボタンを復元）")
+        s = s & PackEntry("top.newChat", "新しいチャット")
+        s = s & PackEntry("top.history", "履歴")
+        s = s & PackEntry("top.language", "言語")
+        s = s & PackEntry("top.settings", "設定")
+        s = s & PackEntry("lang.menuTitle", "表示言語")
+        s = s & PackEntry("lang.empty", "(言語ファイルが見つかりません)")
+        s = s & PackEntry("lang.switched", "言語を切り替えました: ")
+        s = s & PackEntry("welcome.title", "何かお手伝いできますか？")
+        s = s & PackEntry("sug.explain", "選択したコードを説明")
+        s = s & PackEntry("sug.fix", "現在のファイルの問題を修正")
+        s = s & PackEntry("sug.refactor", "このコードをリファクタリング")
+        s = s & PackEntry("sug.test", "このコードのテストを作成")
+        s = s & PackEntry("sug.explainPrompt", "選択したコードを説明してください。")
+        s = s & PackEntry("sug.fixPrompt", "現在のファイル内のバグを見つけて修正してください。")
+        s = s & PackEntry("sug.refactorPrompt", "選択したコードをリファクタリングしてください。")
+        s = s & PackEntry("sug.testPrompt", "選択したコードのテストを作成してください。")
+        s = s & PackEntry("chat.placeholder", "メッセージを入力 (Enter で送信、Shift/Ctrl+Enter で改行)")
+        s = s & PackEntry("chat.attachTip", "現在のファイルを添付")
+        s = s & PackEntry("chat.noEndpoint", "エンドポイントなし")
+        s = s & PackEntry("chat.selectEndpoint", "エンドポイントを選択")
+        s = s & PackEntry("chat.endpointTipPrefix", "エンドポイント / モデル: ")
+        s = s & PackEntry("chat.unset", "(未設定)")
+        s = s & PackEntry("chat.thinkingTip", "思考レベル")
+        s = s & PackEntry("chat.modeTip", "作業モード: 手動 / 目標 / 計画 / 許可")
+        s = s & PackEntry("chat.undoAi", "直前の AI 変更を元に戻す")
+        s = s & PackEntry("chat.undoAiTip", "ファイルがその後変更されていなければ直前の AI 書き込みを元に戻します")
+        s = s & PackEntry("chat.cancelAuto", "自動修復を停止")
+        s = s & PackEntry("chat.continueCompile", "修復を続行")
+        s = s & PackEntry("chat.send", "送信")
+        s = s & PackEntry("chat.stopTask", "タスクを停止")
+        s = s & PackEntry("chat.insertMessage", "実行中のタスクにメッセージを挿入")
+        s = s & PackEntry("chat.copied", "コピーしました")
+        s = s & PackEntry("chat.imagePreviewHint", "画像をクリックまたは Esc で閉じる")
+        s = s & PackEntry("chat.stopBeforeAction", "この操作を行う前に現在のタスクを停止してください。")
+        s = s & PackEntry("mode.manual", "手動")
+        s = s & PackEntry("mode.manualHint", "書き込み操作の前に承認を求める")
+        s = s & PackEntry("mode.goal", "目標")
+        s = s & PackEntry("mode.goalHint", "長期タスクを作成して管理")
+        s = s & PackEntry("mode.plan", "計画")
+        s = s & PackEntry("mode.planHint", "先に調査し計画を提出、承認後に実行")
+        s = s & PackEntry("mode.allow", "許可")
+        s = s & PackEntry("mode.allowHint", "書き込みとローカルコマンドを確認なしで実行")
+        s = s & PackEntry("think.off", "オフ")
+        s = s & PackEntry("think.low", "低")
+        s = s & PackEntry("think.medium", "中")
+        s = s & PackEntry("think.high", "高")
+        s = s & PackEntry("think.xhigh", "超高")
+        s = s & PackEntry("think.max", "最大")
+        s = s & PackEntry("think.ultra", "ウルトラ")
+        s = s & PackEntry("queue.title", "キュー内のメッセージ")
+        s = s & PackEntry("queue.subtitle", "エージェントの現在作業完了後に送信")
+        s = s & PackEntry("queue.expand", "キューを展開")
+        s = s & PackEntry("queue.collapse", "キューを折りたたむ")
+        s = s & PackEntry("queue.sendNow", "今すぐ会話に送信")
+        s = s & PackEntry("queue.edit", "編集")
+        s = s & PackEntry("queue.delete", "削除")
+        s = s & PackEntry("queue.saveEdit", "変更を保存")
+        s = s & PackEntry("queue.cancelEdit", "キャンセル")
+        s = s & PackEntry("queue.attachmentTag", " [添付×{n}]")
+        s = s & PackEntry("ctx.undo", "元に戻す")
+        s = s & PackEntry("ctx.redo", "やり直し")
+        s = s & PackEntry("ctx.cut", "切り取り")
+        s = s & PackEntry("ctx.copy", "コピー")
+        s = s & PackEntry("ctx.paste", "貼り付け")
+        s = s & PackEntry("ctx.selectAll", "すべて選択")
+        s = s & PackEntry("picker.modelFilter", "モデルを絞り込み...")
+        s = s & PackEntry("picker.noMatch", "(一致なし)")
+        s = s & PackEntry("picker.endpointFilter", "エンドポイント名で絞り込み...")
+        s = s & PackEntry("picker.noEndpointMatch", "(一致するエンドポイントがありません)")
+        s = s & PackEntry("history.search", "履歴を検索...")
+        s = s & PackEntry("history.tooMany", "(結果が多すぎます。検索で絞り込んでください)")
+        s = s & PackEntry("history.empty", "(会話履歴はありません)")
+        s = s & PackEntry("settings.back", "チャットに戻る")
+        s = s & PackEntry("settings.title", "AI モデル")
+        s = s & PackEntry("settings.keepOneTip", "少なくとも 1 つのエンドポイントが必要です！")
+        s = s & PackEntry("settings.newEndpoint", "新規エンドポイント")
+        s = s & PackEntry("settings.edit", "編集")
+        s = s & PackEntry("settings.rename", "名前変更")
+        s = s & PackEntry("settings.delete", "削除")
+        s = s & PackEntry("settings.editTitle", "エンドポイント編集")
+        s = s & PackEntry("settings.close", "閉じる")
+        s = s & PackEntry("settings.secConn", "接続")
+        s = s & PackEntry("settings.protocol", "プロトコル")
+        s = s & PackEntry("settings.address", "ベース URL")
+        s = s & PackEntry("settings.addressPlaceholder", "必須、例: http://127.0.0.1:3425/v1")
+        s = s & PackEntry("settings.apiKey", "API キー")
+        s = s & PackEntry("settings.keepCurrentPlaceholder", "空欄で既存の値を維持")
+        s = s & PackEntry("settings.secModel", "モデル")
+        s = s & PackEntry("settings.model", "モデル")
+        s = s & PackEntry("settings.modelPlaceholder", "必須、入力または ▾ で選択")
+        s = s & PackEntry("settings.secRequest", "リクエスト")
+        s = s & PackEntry("settings.retries", "リトライ回数")
+        s = s & PackEntry("settings.timeout", "タイムアウト（秒）")
+        s = s & PackEntry("settings.timeoutHint", "接続・送信・読み取り各フェーズの上限時間；空欄で維持。")
+        s = s & PackEntry("settings.temperature", "Temperature（任意・詳細）")
+        s = s & PackEntry("settings.temperaturePlaceholder", "空欄でモデルのデフォルトを使用")
+        s = s & PackEntry("settings.temperatureHint", "空欄時は未送信；0 は明示的に送信（対応はモデル依存）。")
+        s = s & PackEntry("settings.context", "添付ソース文字数上限")
+        s = s & PackEntry("settings.contextPlaceholder", "空欄で既定値 {limit} 文字")
+        s = s & PackEntry("settings.contextHint", "初回添付ソースのみ制限（既定 {limit} 文字）；モデルのコンテキスト長や read_file は制限しません。")
+        s = s & PackEntry("settings.save", "保存")
+        s = s & PackEntry("settings.test", "接続テスト")
+        s = s & PackEntry("settings.renameTitle", "エンドポイント名変更")
+        s = s & PackEntry("settings.ok", "OK")
+        s = s & PackEntry("settings.cancel", "キャンセル")
+        s = s & PackEntry("settings.deleteTitle", "エンドポイント削除")
+        s = s & PackEntry("settings.deleteConfirmPrefix", "「")
+        s = s & PackEntry("settings.deleteConfirmSuffix", "」を削除しますか？この操作は取り消せません。")
+        s = s & PackEntry("config.keyDecryptFailed", "保存済みの API キーを復号できません（{detail}）。別の Windows アカウントで保存された可能性があります。再入力してください。")
+        s = s & PackEntry("config.keyEncryptFailed", "今回は API キーを暗号化して保存できませんでした（{detail}）。平文で保存されました。")
+        s = s & PackEntry("config.keyInvalidHex", "無効な暗号化データ形式")
+        s = s & PackEntry("config.keyInvalidLength", "復号後のキー長が無効です")
+        s = s & PackEntry("config.savePinFailed", "パネル固定設定を保存できませんでした。状態は変更されていません。")
+        s = s & PackEntry("config.saveLangFailed", "言語設定を保存できませんでした。言語は変更されていません。", False)
+        s = s & "}" & vbLf
+        PackJaJp = s
+    End Function
+
+End Module

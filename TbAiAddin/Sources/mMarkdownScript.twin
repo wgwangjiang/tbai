@@ -1,0 +1,418 @@
+' Safe DOM-only Markdown renderer for assistant chat bubbles.
+Option Explicit
+
+Public Module mMarkdownScript
+    Public Function BridgeScript() As String
+        Dim js As String
+        js = js & "/* TbAi Markdown Renderer: safe DOM-only formatting inside shadow root. */" & vbLf
+        js = js & "(function markdownRenderer() {" & vbLf
+        js = js & "  'use strict';" & vbLf
+        js = js & "  if (typeof root.__tbaiMdDispose === 'function') root.__tbaiMdDispose();" & vbLf
+        js = js & "  var dead = false, timer = 0, observer = null;" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function readRawText(el) {" & vbLf
+        js = js & "    if (!el) return '';" & vbLf
+        js = js & "    if (!el.childNodes || el.childNodes.length === 0) return el.textContent || el.innerText || '';" & vbLf
+        js = js & "    var out = '';" & vbLf
+        js = js & "    function walk(n) {" & vbLf
+        js = js & "      if (!n) return;" & vbLf
+        js = js & "      if (n.nodeType === 3) { out += n.nodeValue || ''; return; }" & vbLf
+        js = js & "      if (n.nodeType !== 1) return;" & vbLf
+        js = js & "      var tag = String(n.tagName || '').toUpperCase();" & vbLf
+        js = js & "      if (tag === 'BR') { out += '\n'; return; }" & vbLf
+        js = js & "      var isBlock = (tag === 'DIV' || tag === 'P') && n !== el && out.length > 0 && out.charAt(out.length - 1) !== '\n';" & vbLf
+        js = js & "      if (isBlock) out += '\n';" & vbLf
+        js = js & "      var ch = n.childNodes;" & vbLf
+        js = js & "      for (var i = 0; i < ch.length; i++) walk(ch[i]);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    walk(el);" & vbLf
+        js = js & "    return out.replace(/\r\n?/g, '\n');" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  root.__tbaiReadRawText = readRawText;" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function setStyles(el, map) {" & vbLf
+        js = js & "    for (var k in map) {" & vbLf
+        js = js & "      if (Object.prototype.hasOwnProperty.call(map, k)) el.style[k] = map[k];" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return el;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function makeEl(tag, styles, text) {" & vbLf
+        js = js & "    var el = document.createElement(tag);" & vbLf
+        js = js & "    if (styles) setStyles(el, styles);" & vbLf
+        js = js & "    if (text !== undefined) el.textContent = text;" & vbLf
+        js = js & "    return el;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function findInlineEnd(str, start, delim) {" & vbLf
+        js = js & "    var i = start;" & vbLf
+        js = js & "    while (i < str.length) {" & vbLf
+        js = js & "      if (str.charAt(i) === '\\') { i += 2; continue; }" & vbLf
+        js = js & "      if (str.slice(i, i + delim.length) === delim) return i;" & vbLf
+        js = js & "      i++;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return -1;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function appendInline(parent, text) {" & vbLf
+        js = js & "    var i = 0, buf = '';" & vbLf
+        js = js & "    function flushBuf() {" & vbLf
+        js = js & "      if (buf.length > 0) {" & vbLf
+        js = js & "        parent.appendChild(document.createTextNode(buf));" & vbLf
+        js = js & "        buf = '';" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    while (i < text.length) {" & vbLf
+        js = js & "      var ch = text.charAt(i);" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (ch === '\\' && i + 1 < text.length && '\\`*_~#[]()!'.indexOf(text.charAt(i + 1)) >= 0) {" & vbLf
+        js = js & "        buf += text.charAt(i + 1);" & vbLf
+        js = js & "        i += 2;" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (ch === '`') {" & vbLf
+        js = js & "        var tickEnd = i;" & vbLf
+        js = js & "        while (tickEnd < text.length && text.charAt(tickEnd) === '`') tickEnd++;" & vbLf
+        js = js & "        var delim = text.slice(i, tickEnd);" & vbLf
+        js = js & "        var closeTick = text.indexOf(delim, tickEnd);" & vbLf
+        js = js & "        if (closeTick > tickEnd) {" & vbLf
+        js = js & "          flushBuf();" & vbLf
+        js = js & "          var codeText = text.slice(tickEnd, closeTick);" & vbLf
+        js = js & "          if (codeText.length >= 2 && codeText.charAt(0) === ' ' && codeText.charAt(codeText.length - 1) === ' ' && codeText.trim().length > 0) {" & vbLf
+        js = js & "            codeText = codeText.slice(1, -1);" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "          parent.appendChild(makeEl('code', {" & vbLf
+        js = js & "            fontFamily: 'Consolas, Courier New, monospace'," & vbLf
+        js = js & "            fontSize: '0.92em'," & vbLf
+        js = js & "            padding: '1px 4px'," & vbLf
+        js = js & "            borderRadius: '4px'," & vbLf
+        js = js & "            background: 'rgba(128,128,128,0.16)'" & vbLf
+        js = js & "          }, codeText));" & vbLf
+        js = js & "          i = closeTick + delim.length;" & vbLf
+        js = js & "          continue;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        buf += delim;" & vbLf
+        js = js & "        i = tickEnd;" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (text.slice(i, i + 2) === '**') {" & vbLf
+        js = js & "        var closeBold = findInlineEnd(text, i + 2, '**');" & vbLf
+        js = js & "        if (closeBold > i + 2) {" & vbLf
+        js = js & "          var innerBold = text.slice(i + 2, closeBold);" & vbLf
+        js = js & "          if (innerBold.trim().length > 0) {" & vbLf
+        js = js & "            flushBuf();" & vbLf
+        js = js & "            var strongEl = makeEl('strong', { fontWeight: '700' });" & vbLf
+        js = js & "            appendInline(strongEl, innerBold);" & vbLf
+        js = js & "            parent.appendChild(strongEl);" & vbLf
+        js = js & "            i = closeBold + 2;" & vbLf
+        js = js & "            continue;" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (text.slice(i, i + 2) === '~~') {" & vbLf
+        js = js & "        var closeStrike = findInlineEnd(text, i + 2, '~~');" & vbLf
+        js = js & "        if (closeStrike > i + 2 && text.slice(i + 2, closeStrike).trim().length > 0) {" & vbLf
+        js = js & "          flushBuf();" & vbLf
+        js = js & "          var delEl = makeEl('del', { opacity: '0.8' });" & vbLf
+        js = js & "          appendInline(delEl, text.slice(i + 2, closeStrike));" & vbLf
+        js = js & "          parent.appendChild(delEl);" & vbLf
+        js = js & "          i = closeStrike + 2;" & vbLf
+        js = js & "          continue;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (ch === '[') {" & vbLf
+        js = js & "        var closeBr = text.indexOf(']', i + 1);" & vbLf
+        js = js & "        if (closeBr > i + 1 && text.charAt(closeBr + 1) === '(') {" & vbLf
+        js = js & "          var closePar = text.indexOf(')', closeBr + 2);" & vbLf
+        js = js & "          if (closePar > closeBr + 2) {" & vbLf
+        js = js & "            var label = text.slice(i + 1, closeBr);" & vbLf
+        js = js & "            var href = text.slice(closeBr + 2, closePar).trim();" & vbLf
+        js = js & "            if (label.indexOf('\n') < 0 && href.indexOf(' ') < 0) {" & vbLf
+        js = js & "              flushBuf();" & vbLf
+        js = js & "              var linkEl = makeEl('span', { textDecoration: 'underline', opacity: '0.95' });" & vbLf
+        js = js & "              linkEl.title = href;" & vbLf
+        js = js & "              appendInline(linkEl, label);" & vbLf
+        js = js & "              parent.appendChild(linkEl);" & vbLf
+        js = js & "              i = closePar + 1;" & vbLf
+        js = js & "              continue;" & vbLf
+        js = js & "            }" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (ch === '*' && text.charAt(i + 1) !== '*') {" & vbLf
+        js = js & "        var prevCh = i > 0 ? text.charAt(i - 1) : '';" & vbLf
+        js = js & "        var nextCh = i + 1 < text.length ? text.charAt(i + 1) : '';" & vbLf
+        js = js & "        if (nextCh && !/[\s.*]/.test(nextCh) && !/[A-Za-z0-9_.]/.test(prevCh)) {" & vbLf
+        js = js & "          var closeIt = findInlineEnd(text, i + 1, '*');" & vbLf
+        js = js & "          if (closeIt > i + 1) {" & vbLf
+        js = js & "            var itPrev = text.charAt(closeIt - 1);" & vbLf
+        js = js & "            var itAfter = closeIt + 1 < text.length ? text.charAt(closeIt + 1) : '';" & vbLf
+        js = js & "            if (!/\s/.test(itPrev) && text.charAt(closeIt + 1) !== '*' && !/[A-Za-z0-9_]/.test(itAfter)) {" & vbLf
+        js = js & "              flushBuf();" & vbLf
+        js = js & "              var emEl = makeEl('em', { fontStyle: 'italic' });" & vbLf
+        js = js & "              appendInline(emEl, text.slice(i + 1, closeIt));" & vbLf
+        js = js & "              parent.appendChild(emEl);" & vbLf
+        js = js & "              i = closeIt + 1;" & vbLf
+        js = js & "              continue;" & vbLf
+        js = js & "            }" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      buf += ch;" & vbLf
+        js = js & "      i++;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    flushBuf();" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function isFenceStart(line) { return /^\s*```/.exec(line); }" & vbLf
+        js = js & "  function isHeading(line) { return /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line); }" & vbLf
+        js = js & "  function isHr(line) { return /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line); }" & vbLf
+        js = js & "  function isQuote(line) { return /^\s*>\s?(.*)$/.exec(line); }" & vbLf
+        js = js & "  function isUl(line) { return /^(\s*)[-+*]\s+(.*)$/.exec(line); }" & vbLf
+        js = js & "  function isOl(line) { return /^(\s*)(\d+)\.\s+(.*)$/.exec(line); }" & vbLf
+        js = js & "  function isTableSep(line) { return /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line); }" & vbLf
+        js = js & "  function splitTableRow(line) {" & vbLf
+        js = js & "    var s = line.trim();" & vbLf
+        js = js & "    if (s.charAt(0) === '|') s = s.slice(1);" & vbLf
+        js = js & "    if (s.charAt(s.length - 1) === '|') s = s.slice(0, -1);" & vbLf
+        js = js & "    return s.split('|').map(function (c) { return c.trim(); });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function renderMarkdown(container, raw) {" & vbLf
+        js = js & "    while (container.firstChild) container.removeChild(container.firstChild);" & vbLf
+        js = js & "    var text = String(raw || '').replace(/\r\n?/g, '\n');" & vbLf
+        js = js & "    var lines = text.split('\n');" & vbLf
+        js = js & "    var i = 0;" & vbLf
+        js = js & "    var firstBlock = true;" & vbLf
+        js = js & "" & vbLf
+        js = js & "    function addBlock(el, topGap) {" & vbLf
+        js = js & "      if (!firstBlock && topGap) el.style.marginTop = topGap;" & vbLf
+        js = js & "      firstBlock = false;" & vbLf
+        js = js & "      container.appendChild(el);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "" & vbLf
+        js = js & "    while (i < lines.length) {" & vbLf
+        js = js & "      var line = lines[i];" & vbLf
+        js = js & "      if (!line.trim()) { i++; continue; }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (isFenceStart(line)) {" & vbLf
+        js = js & "        var lang = line.trim().slice(3).trim();" & vbLf
+        js = js & "        var codeLines = [];" & vbLf
+        js = js & "        i++;" & vbLf
+        js = js & "        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {" & vbLf
+        js = js & "          codeLines.push(lines[i]);" & vbLf
+        js = js & "          i++;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        if (i < lines.length) i++;" & vbLf
+        js = js & "        var wrap = makeEl('div', {" & vbLf
+        js = js & "          borderRadius: '6px'," & vbLf
+        js = js & "          border: '1px solid var(--themeAddinBorderColor, rgba(128,128,128,0.35))'," & vbLf
+        js = js & "          background: 'rgba(128,128,128,0.10)'," & vbLf
+        js = js & "          overflow: 'hidden'" & vbLf
+        js = js & "        });" & vbLf
+        js = js & "        if (lang) {" & vbLf
+        js = js & "          wrap.appendChild(makeEl('div', {" & vbLf
+        js = js & "            fontSize: '11px'," & vbLf
+        js = js & "            opacity: '0.75'," & vbLf
+        js = js & "            padding: '3px 8px'," & vbLf
+        js = js & "            borderBottom: '1px solid var(--themeAddinBorderColor, rgba(128,128,128,0.25))'," & vbLf
+        js = js & "            fontFamily: 'Consolas, Courier New, monospace'" & vbLf
+        js = js & "          }, lang));" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        wrap.appendChild(makeEl('pre', {" & vbLf
+        js = js & "          margin: '0'," & vbLf
+        js = js & "          padding: '8px 10px'," & vbLf
+        js = js & "          fontFamily: 'Consolas, Courier New, monospace'," & vbLf
+        js = js & "          fontSize: '12px'," & vbLf
+        js = js & "          lineHeight: '1.45'," & vbLf
+        js = js & "          whiteSpace: 'pre-wrap'," & vbLf
+        js = js & "          wordBreak: 'break-word'" & vbLf
+        js = js & "        }, codeLines.join('\n')));" & vbLf
+        js = js & "        addBlock(wrap, '8px');" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      var hm = isHeading(line);" & vbLf
+        js = js & "      if (hm) {" & vbLf
+        js = js & "        var lvl = hm[1].length;" & vbLf
+        js = js & "        var fs = lvl === 1 ? '16px' : lvl === 2 ? '15px' : lvl === 3 ? '14px' : '13px';" & vbLf
+        js = js & "        var hd = makeEl('div', { fontWeight: '700', fontSize: fs, lineHeight: '1.4' });" & vbLf
+        js = js & "        appendInline(hd, hm[2].replace(/\s+#+\s*$/, ''));" & vbLf
+        js = js & "        addBlock(hd, '10px');" & vbLf
+        js = js & "        i++;" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (isHr(line)) {" & vbLf
+        js = js & "        addBlock(makeEl('hr', {" & vbLf
+        js = js & "          border: 'none'," & vbLf
+        js = js & "          borderTop: '1px solid var(--themeAddinBorderColor, rgba(128,128,128,0.35))'," & vbLf
+        js = js & "          margin: '8px 0'" & vbLf
+        js = js & "        }), '8px');" & vbLf
+        js = js & "        i++;" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (line.indexOf('|') >= 0 && i + 1 < lines.length && isTableSep(lines[i + 1])) {" & vbLf
+        js = js & "        var headers = splitTableRow(line);" & vbLf
+        js = js & "        var tbl = makeEl('table', { width: '100%', borderCollapse: 'collapse', fontSize: '12px' });" & vbLf
+        js = js & "        var thead = makeEl('thead');" & vbLf
+        js = js & "        var htr = makeEl('tr');" & vbLf
+        js = js & "        for (var hi = 0; hi < headers.length; hi++) {" & vbLf
+        js = js & "          var th = makeEl('th', {" & vbLf
+        js = js & "            textAlign: 'left'," & vbLf
+        js = js & "            padding: '4px 6px'," & vbLf
+        js = js & "            border: '1px solid var(--themeAddinBorderColor, rgba(128,128,128,0.35))'," & vbLf
+        js = js & "            background: 'rgba(128,128,128,0.12)'," & vbLf
+        js = js & "            fontWeight: '600'" & vbLf
+        js = js & "          });" & vbLf
+        js = js & "          appendInline(th, headers[hi]);" & vbLf
+        js = js & "          htr.appendChild(th);" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        thead.appendChild(htr);" & vbLf
+        js = js & "        tbl.appendChild(thead);" & vbLf
+        js = js & "        var tbody = makeEl('tbody');" & vbLf
+        js = js & "        i += 2;" & vbLf
+        js = js & "        while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') >= 0) {" & vbLf
+        js = js & "          var cells = splitTableRow(lines[i]);" & vbLf
+        js = js & "          var btr = makeEl('tr');" & vbLf
+        js = js & "          for (var ci = 0; ci < headers.length; ci++) {" & vbLf
+        js = js & "            var td = makeEl('td', {" & vbLf
+        js = js & "              padding: '4px 6px'," & vbLf
+        js = js & "              border: '1px solid var(--themeAddinBorderColor, rgba(128,128,128,0.35))'" & vbLf
+        js = js & "            });" & vbLf
+        js = js & "            appendInline(td, ci < cells.length ? cells[ci] : '');" & vbLf
+        js = js & "            btr.appendChild(td);" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "          tbody.appendChild(btr);" & vbLf
+        js = js & "          i++;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        tbl.appendChild(tbody);" & vbLf
+        js = js & "        addBlock(tbl, '8px');" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      if (isQuote(line)) {" & vbLf
+        js = js & "        var qLines = [];" & vbLf
+        js = js & "        while (i < lines.length) {" & vbLf
+        js = js & "          var qm = isQuote(lines[i]);" & vbLf
+        js = js & "          if (!qm) break;" & vbLf
+        js = js & "          qLines.push(qm[1]);" & vbLf
+        js = js & "          i++;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        var bq = makeEl('blockquote', {" & vbLf
+        js = js & "          margin: '0'," & vbLf
+        js = js & "          padding: '2px 0 2px 10px'," & vbLf
+        js = js & "          borderLeft: '3px solid var(--themeAddinBorderColor, rgba(128,128,128,0.5))'," & vbLf
+        js = js & "          opacity: '0.9'" & vbLf
+        js = js & "        });" & vbLf
+        js = js & "        for (var qi = 0; qi < qLines.length; qi++) {" & vbLf
+        js = js & "          if (qi > 0) bq.appendChild(makeEl('br'));" & vbLf
+        js = js & "          appendInline(bq, qLines[qi]);" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        addBlock(bq, '8px');" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      var ulm = isUl(line);" & vbLf
+        js = js & "      var olm = !ulm ? isOl(line) : null;" & vbLf
+        js = js & "      if (ulm || olm) {" & vbLf
+        js = js & "        var isOrd = !!olm;" & vbLf
+        js = js & "        var listEl = makeEl(isOrd ? 'ol' : 'ul', { margin: '0', paddingLeft: '20px' });" & vbLf
+        js = js & "        while (i < lines.length) {" & vbLf
+        js = js & "          var cur = lines[i];" & vbLf
+        js = js & "          var cm = isOrd ? isOl(cur) : isUl(cur);" & vbLf
+        js = js & "          if (!cm) break;" & vbLf
+        js = js & "          var indent = cm[1].length;" & vbLf
+        js = js & "          var bodyText = isOrd ? cm[3] : cm[2];" & vbLf
+        js = js & "          var li = makeEl('li', {" & vbLf
+        js = js & "            marginTop: listEl.childNodes.length ? '3px' : '0'," & vbLf
+        js = js & "            marginLeft: indent >= 2 ? '12px' : '0'" & vbLf
+        js = js & "          });" & vbLf
+        js = js & "          appendInline(li, bodyText);" & vbLf
+        js = js & "          i++;" & vbLf
+        js = js & "          while (i < lines.length && lines[i].trim() && !isUl(lines[i]) && !isOl(lines[i]) && !isFenceStart(lines[i]) && !isHeading(lines[i]) && !isHr(lines[i]) && !isQuote(lines[i])) {" & vbLf
+        js = js & "            li.appendChild(makeEl('br'));" & vbLf
+        js = js & "            appendInline(li, lines[i].trim());" & vbLf
+        js = js & "            i++;" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "          listEl.appendChild(li);" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        addBlock(listEl, '6px');" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "" & vbLf
+        js = js & "      var pLines = [];" & vbLf
+        js = js & "      while (i < lines.length) {" & vbLf
+        js = js & "        var pl = lines[i];" & vbLf
+        js = js & "        if (!pl.trim() || isFenceStart(pl) || isHeading(pl) || isHr(pl) || isQuote(pl) || isUl(pl) || isOl(pl) || (pl.indexOf('|') >= 0 && i + 1 < lines.length && isTableSep(lines[i + 1]))) {" & vbLf
+        js = js & "          break;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        pLines.push(pl);" & vbLf
+        js = js & "        i++;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      var pEl = makeEl('div', { margin: '0' });" & vbLf
+        js = js & "      for (var pi = 0; pi < pLines.length; pi++) {" & vbLf
+        js = js & "        if (pi > 0) pEl.appendChild(makeEl('br'));" & vbLf
+        js = js & "        appendInline(pEl, pLines[pi]);" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      addBlock(pEl, '8px');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function renderAll() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    var owner = root.host || root;" & vbLf
+        js = js & "    if (owner && owner.isConnected === false) { dispose(); return; }" & vbLf
+        js = js & "    var chatLog = root.querySelector('#tbaiChatLog');" & vbLf
+        js = js & "    if (!chatLog) return;" & vbLf
+        js = js & "    var raws = chatLog.querySelectorAll('[id^=""tbaiRaw_""]');" & vbLf
+        js = js & "    for (var i = 0; i < raws.length; i++) {" & vbLf
+        js = js & "      var rawEl = raws[i];" & vbLf
+        js = js & "      var seq = rawEl.id.slice(8);" & vbLf
+        js = js & "      var parent = rawEl.parentNode;" & vbLf
+        js = js & "      if (!parent) continue;" & vbLf
+        js = js & "      var targetEl = parent.querySelector('#tbaiText_' + seq);" & vbLf
+        js = js & "      if (!targetEl) continue;" & vbLf
+        js = js & "      var raw = readRawText(rawEl);" & vbLf
+        js = js & "      if (targetEl.__tbaiRenderedRaw === raw) continue;" & vbLf
+        js = js & "      targetEl.__tbaiRenderedRaw = raw;" & vbLf
+        js = js & "      renderMarkdown(targetEl, raw);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function attachObserver() {" & vbLf
+        js = js & "    if (dead || observer) return;" & vbLf
+        js = js & "    var chatLog = root.querySelector('#tbaiChatLog');" & vbLf
+        js = js & "    if (!chatLog || typeof MutationObserver !== 'function') return;" & vbLf
+        js = js & "    observer = new MutationObserver(function () { renderAll(); });" & vbLf
+        js = js & "    observer.observe(chatLog, { childList: true, subtree: true, characterData: true });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function tick() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    attachObserver();" & vbLf
+        js = js & "    renderAll();" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function dispose() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    dead = true;" & vbLf
+        js = js & "    if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }" & vbLf
+        js = js & "    if (timer) { clearInterval(timer); timer = 0; }" & vbLf
+        js = js & "    if (root.__tbaiMdDispose === dispose) delete root.__tbaiMdDispose;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  root.__tbaiMdDispose = dispose;" & vbLf
+        js = js & "  timer = setInterval(tick, 220);" & vbLf
+        js = js & "  tick();" & vbLf
+        js = js & "})();" & vbLf
+        BridgeScript = js
+    End Function
+End Module

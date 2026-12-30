@@ -1,0 +1,91 @@
+' Generated from PanePin.js; do not edit.
+Option Explicit
+Public Module mPanePinScript
+    Public Function BridgeScript() As String
+        Dim js As String
+        js = js & "/* TbAi 0.4.1, BETA1045-only header guard. Runs in the existing pane closure." & vbLf
+        js = js & " * No geometry/layout storage, no docking helpers or global close overrides." & vbLf
+        js = js & " * Native instance rebind is owned by the DLL's OnClose/one-shot timer, not JS." & vbLf
+        js = js & " * Never reinsert cached DOM from an unloaded owner. */" & vbLf
+        js = js & "(function panePin() {" & vbLf
+        js = js & "  'use strict';" & vbLf
+        js = js & "  if (typeof root.__tbaiPinDispose === 'function') root.__tbaiPinDispose();" & vbLf
+        js = js & "  var dead = false, timer = 0, tracked = new Map();" & vbLf
+        js = js & "  var originalPane = window.toolWindowsById && window.toolWindowsById['TbAi.Pane'];" & vbLf
+        js = js & "  var body = originalPane && originalPane.bodyElement;" & vbLf
+        js = js & "  var field = root.querySelector('#tbaiPanePinned');" & vbLf
+        js = js & "  function owner() {" & vbLf
+        js = js & "    var p = window.toolWindowsById && window.toolWindowsById['TbAi.Pane'];" & vbLf
+        js = js & "    if (!p || (p.shadowDom || p.bodyElement || p) !== root) return null;" & vbLf
+        js = js & "    return p;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function pinned() { return !!field && field.value === '1'; }" & vbLf
+        js = js & "  function protectedNow() { return pinned() && (!body || body.childNodes.length > 0); }" & vbLf
+        js = js & "  function restoreOne(old, el) {" & vbLf
+        js = js & "    if (el.style.getPropertyValue('visibility') === 'hidden') {" & vbLf
+        js = js & "      if (old.visValue) el.style.setProperty('visibility', old.visValue, old.visPriority);" & vbLf
+        js = js & "      else el.style.removeProperty('visibility');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (el.style.getPropertyValue('pointer-events') === 'none') {" & vbLf
+        js = js & "      if (old.peValue) el.style.setProperty('pointer-events', old.peValue, old.pePriority);" & vbLf
+        js = js & "      else el.style.removeProperty('pointer-events');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function restore() {" & vbLf
+        js = js & "    tracked.forEach(restoreOne);" & vbLf
+        js = js & "    tracked.clear();" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function tick() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    var p = owner();" & vbLf
+        js = js & "    /* A gripper drag temporarily detaches nodes. Do not dispose just because" & vbLf
+        js = js & "     * isConnected=false; registration identity is the lifecycle authority. */" & vbLf
+        js = js & "    if (!p) { dispose(); return; }" & vbLf
+        js = js & "    if (body && !body.childNodes.length && !pinned()) { restore(); return; }" & vbLf
+        js = js & "    if (!protectedNow()) { restore(); return; }" & vbLf
+        js = js & "    var header = p.sectionHeader;" & vbLf
+        js = js & "    if (!header || typeof header.querySelectorAll !== 'function') return;" & vbLf
+        js = js & "    tracked.forEach(function (old, el) {" & vbLf
+        js = js & "      if (!header.contains(el)) {" & vbLf
+        js = js & "        restoreOne(old, el);" & vbLf
+        js = js & "        tracked.delete(el);" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    header.querySelectorAll('.codicon-close').forEach(function (el) {" & vbLf
+        js = js & "      if (!tracked.has(el)) {" & vbLf
+        js = js & "        tracked.set(el, {" & vbLf
+        js = js & "          visValue: el.style.getPropertyValue('visibility')," & vbLf
+        js = js & "          visPriority: el.style.getPropertyPriority('visibility')," & vbLf
+        js = js & "          peValue: el.style.getPropertyValue('pointer-events')," & vbLf
+        js = js & "          pePriority: el.style.getPropertyPriority('pointer-events')" & vbLf
+        js = js & "        });" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      el.style.setProperty('visibility', 'hidden', 'important');" & vbLf
+        js = js & "      el.style.setProperty('pointer-events', 'none', 'important');" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function guard(event) {" & vbLf
+        js = js & "    if (dead || !protectedNow()) return;" & vbLf
+        js = js & "    var p = owner(), header = p && p.sectionHeader;" & vbLf
+        js = js & "    if (!header) return;" & vbLf
+        js = js & "    var path = typeof event.composedPath === 'function' ? event.composedPath() : [];" & vbLf
+        js = js & "    if (path.indexOf(header) < 0 && !(event.target && header.contains(event.target))) return;" & vbLf
+        js = js & "    var close = path.some(function (el) { return el && el.classList && el.classList.contains('codicon-close') && header.contains(el); });" & vbLf
+        js = js & "    if (!close) return;" & vbLf
+        js = js & "    event.preventDefault(); event.stopImmediatePropagation();" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function dispose() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    dead = true; restore();" & vbLf
+        js = js & "    if (timer) clearInterval(timer);" & vbLf
+        js = js & "    document.removeEventListener('click', guard, true);" & vbLf
+        js = js & "    if (root.__tbaiPinDispose === dispose) delete root.__tbaiPinDispose;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  root.__tbaiPinDispose = dispose;" & vbLf
+        js = js & "  document.addEventListener('click', guard, true);" & vbLf
+        js = js & "  timer = setInterval(tick, 150); tick();" & vbLf
+        js = js & "})();" & vbLf
+        js = js & "" & vbLf
+        BridgeScript = js
+    End Function
+End Module

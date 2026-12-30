@@ -1,0 +1,115 @@
+' mFilePicker -- the Windows "open file" dialog, so the attach button can
+' pick a file the way every other program on the machine does.
+'
+' The IDE's own dialog is not reachable from an add-in, so this calls the
+' common dialog directly. The structure GETOPENFILENAMEW is declared here in
+' full: the package has no Windows API types, and the call needs the size
+' of it.
+'
+' The add-in runs inside the compiler's process, which owns a window, so the
+' dialog is modal to that process the same way a message box would be.
+Public Module mFilePicker
+
+    ' A filter in the "Open FileName" format: pairs of name, pattern, ended
+    ' by two nulls. This one is everything, then the image formats, then the
+    ' text formats.
+    Private Const FILTER As String = _
+        "All files (*.*)" & vbNullChar & "*.*" & vbNullChar & _
+        "Images (*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp)" & vbNullChar & "*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp" & vbNullChar & _
+        "Source (*.twin;*.tbform;*.bas;*.cls;*.txt)" & vbNullChar & "*.twin;*.tbform;*.bas;*.cls;*.txt" & vbNullChar & _
+        vbNullChar
+
+    ' The widest path the dialog may hand back. MAX_PATH is 260, and the
+    ' buffer is that plus room for the name the dialog writes.
+    Private Const MAX_PATH_CHARS As Long = 260
+
+    ' Shows the dialog. Returns the chosen path, or "" when the user
+    ' cancels. The owner is the compiler's own window, found from the title
+    ' the IDE puts on it; when that fails the dialog is shown unowned, which
+    ' still works.
+    Public Function Pick(Optional ByVal title As String = "Attach a file") As String
+        On Error GoTo Failed
+        Dim ofn As OPENFILENAMEW
+        Dim buffer As String
+        buffer = String$(MAX_PATH_CHARS, vbNullChar)
+
+        With ofn
+            .lStructSize = LenB(ofn)
+            .hwndOwner = 0
+            .hInstance = 0
+            .lpstrFilter = StrPtr(FILTER)
+            .lpstrCustomFilter = 0
+            .nMaxCustFilter = 0
+            .nFilterIndex = 1
+            .lpstrFile = StrPtr(buffer)
+            .nMaxFile = MAX_PATH_CHARS
+            .lpstrFileTitle = 0
+            .nMaxFileTitle = 0
+            .lpstrInitialDir = 0
+            .lpstrTitle = StrPtr(title)
+            .Flags = OFN_EXPLORER Or OFN_FILEMUSTEXIST Or OFN_PATHMUSTEXIST Or OFN_NOCHANGEDIR
+            .nFileOffset = 0
+            .nFileExtension = 0
+            .lpstrDefExt = 0
+            .lCustData = 0
+            .lpfnHook = 0
+            .lpTemplateName = 0
+        End With
+
+        If GetOpenFileNameW(ofn) <> 0 Then
+            Pick = NullTerminated(buffer)
+        Else
+            Pick = ""
+        End If
+        Exit Function
+    Failed:
+        Pick = ""
+    End Function
+
+    ' The text before the first null: the dialog writes the path there and
+    ' leaves the rest of the buffer alone.
+    Private Function NullTerminated(ByVal buffer As String) As String
+        Dim i As Long
+        For i = 1 To Len(buffer)
+            If AscW(Mid$(buffer, i, 1)) = 0 Then
+                NullTerminated = Left$(buffer, i - 1)
+                Exit Function
+            End If
+        Next
+        NullTerminated = buffer
+    End Function
+
+    ' OPENFILENAMEW, the wide-character form. Field names match the Windows
+    ' declaration so the size the dialog is told is right; the layout is
+    ' what commdlg.h says, in order, with the padding a 64-bit build needs.
+    Private Type OPENFILENAMEW
+        lStructSize As Long
+        hwndOwner As LongPtr
+        hInstance As LongPtr
+        lpstrFilter As LongPtr
+        lpstrCustomFilter As LongPtr
+        nMaxCustFilter As Long
+        nFilterIndex As Long
+        lpstrFile As LongPtr
+        nMaxFile As Long
+        lpstrFileTitle As LongPtr
+        nMaxFileTitle As Long
+        lpstrInitialDir As LongPtr
+        lpstrTitle As LongPtr
+        Flags As Long
+        nFileOffset As Integer
+        nFileExtension As Integer
+        lpstrDefExt As LongPtr
+        lCustData As LongPtr
+        lpfnHook As LongPtr
+        lpTemplateName As LongPtr
+    End Type
+
+    Private Const OFN_EXPLORER As Long = &H80000
+    Private Const OFN_FILEMUSTEXIST As Long = &H1000
+    Private Const OFN_PATHMUSTEXIST As Long = &H800
+    Private Const OFN_NOCHANGEDIR As Long = &H8
+
+    Private Declare PtrSafe Function GetOpenFileNameW Lib "comdlg32" (ByRef ofn As OPENFILENAMEW) As Long
+
+End Module

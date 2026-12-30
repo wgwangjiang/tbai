@@ -1,0 +1,2 @@
+' AiWorker is no longer used: the request is run by mAiClient's own
+' thread function, which does not need an object of its own.

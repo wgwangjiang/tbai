@@ -1,0 +1,49 @@
+{
+  "skill": "ide-ai-assistant-engineering",
+  "skillVersion": "1.0.0",
+  "recordKind": "historical-capture-snapshot",
+  "currentPackageVersion": "1.5.0",
+  "latestSupplementDate": "2026-12-08",
+  "latestSupplementBaseline": "TbAi 0.4.52",
+  "interpretation": "skillVersion and caseBaseline describe the original capture only; currentPackageVersion and latestSupplementBaseline reflect the v1.5.0 update through TbAi 0.4.52. See sources.md for exact scope and real-IDE GUI boundaries.",
+  "caseBaseline": "TbAi 0.2.63",
+  "evidenceDate": "2026-11-25",
+  "scope": "Historical evidence summary; not a rerun of original plugin regression during Skill authoring",
+  "sources": {
+    "sessions": [
+      {"sourceId": "S-CONTINUE", "title": "继续", "sessionId": "session-3de3a55b-d5f3-48ed-b6a0-952f0405725b", "recordsAtCapture": 7812, "framesAtCapture": 3952, "seqRange": [0, 7810], "developmentCutoffSeq": 7621},
+      {"sourceId": "S-CHECK", "title": "检查最新插件安装及问题", "sessionId": "session-babbc4b1-bc55-4ad4-9ca0-2ca8931353a0", "recordsAtCapture": 22117, "framesAtCapture": 12236, "seqRange": [0, 22115]},
+      {"sourceId": "S-WEATHER", "title": "深圳今日天气查询", "sessionId": "session-03083fd3-93ca-4c92-95df-927318556db8", "recordsAtCapture": 50, "framesAtCapture": 24, "seqRange": [0, 48], "pluginDevelopmentChanges": false}
+    ],
+    "changelog": {"pathInOriginalProject": "TbAiAddin/Sources/CHANGELOG.md", "linesAtCapture": 1622, "range": "0.1.0 through 0.2.63", "fullTextRead": true},
+    "tools": {"caseIde": "twinBASIC BETA 1045", "historicalIdeDefect": "BETA 1044 and earlier BETA 1042 documented observations", "caseNode": "v24.19.0", "skillFormatReference": "DSH 0.2.2-rc.5 filesystem skill provider documentation"}
+  },
+  "historicalResults": [
+    {"id": "E54", "version": "0.2.54", "pass": 14, "fail": 0, "verifiedFrom": "changelog and related session text", "coverage": "OpenAI-compatible tool phase, independent objects, safe undo"},
+    {"id": "E55", "version": "0.2.55", "pass": 10, "fail": 0, "verifiedFrom": "changelog and related session text", "coverage": "returned reasoning UI and specialist prompt"},
+    {"id": "E56-core", "version": "0.2.56", "pass": 25, "fail": 0, "requests": 40, "verifiedFrom": "archived summary read", "coverage": "six real-IDE save/diagnostics/repair and stop scenarios"},
+    {"id": "E56-noop", "version": "0.2.56", "pass": 7, "fail": 0, "requests": 3, "verifiedFrom": "archived summary read"},
+    {"id": "E56-enter", "version": "0.2.56", "pass": 7, "fail": 0, "requests": 4, "verifiedFrom": "archived summary read"},
+    {"id": "E56-empty", "version": "0.2.56", "pass": 8, "fail": 0, "requests": 1, "verifiedFrom": "archived summary read"},
+    {"id": "E56-multi", "version": "0.2.56", "pass": 8, "fail": 0, "requests": 5, "verifiedFrom": "archived summary read"},
+    {"id": "E57", "version": "0.2.57", "pass": 20, "fail": 0, "verifiedFrom": "archived summary and script documentation read", "coverage": "normal, socket reset, HTTP401; not a repair of remote GLM availability"},
+    {"id": "E58", "version": "0.2.58", "pass": 41, "fail": 0, "verifiedFrom": "changelog and script documentation", "coverage": "seven timeout/non-timeout classifications with retries mainly disabled"},
+    {"id": "E59", "version": "0.2.59", "pass": 20, "fail": 0, "verifiedFrom": "changelog", "coverage": "seconds UI and millisecond storage roundtrip"},
+    {"id": "E60", "version": "0.2.60", "pass": 29, "fail": 0, "verifiedFrom": "result JSON and case descriptions read", "coverage": "optional parameters, restart persistence, Chat wire, source character limit"},
+    {"id": "E62-negative", "version": "0.2.62-unreleased-experiment", "pass": 6, "fail": 1, "disposition": "reverted; not delivered", "verifiedFrom": "result and experiment documentation", "coverage": "deleting suggested size did not retain actual resized pane"},
+    {"id": "E63", "version": "0.2.63", "pass": 19, "fail": 0, "verifiedFrom": "result JSON and case descriptions read", "coverage": "Historical helper-constructed float/dock/multi-peer/restart/fallback cases; NOT proof of actual six-dot docking. Real user-path docking subsequently failed; custom layout solution removed in 0.2.64. See sources.md and pane-pin-native-layout.md for later distinct evidence."}
+  ],
+  "authoringReview": {
+    "method": "independent read-only adversarial document review",
+    "findings": "no directly substantiated High or Medium issue in reviewed Skill, seven reference documents and two templates",
+    "limits": "review did not rerun IDE, build, provider APIs or original session evidence; install/load checked separately by lead"
+  },
+  "latestOfflineSuites": {
+    "baselineVersion": "TbAi 0.4.52",
+    "date": "2026-12-08",
+    "buildVerification": "win32 & win64 tbbuild 0 errors / 0 warnings / 0 hints / 0 infos; SHA-256 parity with installed DLLs; 21 twin normalized export diffs = 0; LOOP_AS_NEW_HITS = 0",
+    "offlineSuites": "8/8 passed (audit-mirror-sync 1167 lines, check-embedded 165/165, test-form-bridge 111/111, test-bmp-decode 11/11, test-pane-pin 8/8, test-markdown-render 2 suites, test-compile-bridge 5/5, test-send-button 6/6)",
+    "realIdeGuiReplayFor0443Through0452": "not rerun; explicitly scoped as pending manual verification"
+  },
+  "distributionExclusions": ["raw session logs", "private reasoning blocks", "live endpoint configuration", "real credentials", "original private source code", "complete production request bodies", "IDE registry snapshots"]
+}

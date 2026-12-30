@@ -1,0 +1,453 @@
+' mFormTools 0.3.4 -- asynchronous, snapshot-bound native form operations.
+' The page owns designer objects; this module never waits or pumps messages.
+Option Explicit
+
+Public Class FormToolResult
+    Public Text As String
+    Public Recoverable As Boolean
+    Public Failure As String
+    Public ReadOk As Boolean
+    Public Wrote As Boolean
+    Public NeedsRead As Boolean
+    Public Snapshot As String
+    Public SourcePath As String
+    Public SourceText As String
+    Public FormPath As String
+    Public FormText As String
+End Class
+
+Public Module mFormTools
+    Private Declare PtrSafe Function GetTickCount64 Lib "kernel32" () As LongLong
+    Private Const TIMEOUT_MS As LongLong = 40000
+    Private mRequestBox As HtmlElement
+    Private mProject As Project
+    Private mProjectPath As String
+    Private mRequestId As String
+    Private mEpoch As String
+    Private mStarted As LongLong
+    Private mSequence As Long
+    Private mOperation As String
+    Private mLastFailure As String
+
+    Public Function ReadToolDef() As String
+        ReadToolDef = "{" & mJson.Field("type", "function") & "," & mJson.Q() & "function" & mJson.Q() & ":{" & _
+            mJson.Field("name", "read_form") & "," & _
+            mJson.Field("description", "Read the native form designer and its companion .twin source before adding controls. Uses the active source when path is omitted. Returns the existing controls, pixel bounds and a host-held snapshot. Does not modify the form.") & "," & _
+            mJson.Q() & "parameters" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & _
+            mJson.Q() & "properties" & mJson.Q() & ":{" & mJson.Q() & "path" & mJson.Q() & ":{" & _
+            mJson.Field("type", "string") & "," & mJson.Field("description", "Exact current-project Sources path of the form's .twin companion; omit for active source") & "}}," & _
+            mJson.BoolField("additionalProperties", False) & "}}}"
+    End Function
+
+    Public Function WriteToolDef() As String
+        Dim builtInTypesDesc As String
+        builtInTypesDesc = "Built-in VB, Common Controls, and toolbox types: CommandButton, TextBox, ListBox, Label, CheckBox, ComboBox, OptionButton, Frame, PictureBox, Image, Shape, Line, HScrollBar, VScrollBar, Timer, FileListBox, DirListBox, DriveListBox, Data, OLE, ProgressBar, Slider, DTPicker, ImageList, ListView, MonthView, TreeView, UpDown, CheckMark, QRCode, WebView2, or any non-form Windows control present in the project's live toolbox reported by read_form."
+        Dim props As String
+        props = mJson.Q() & "type" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & _
+            mJson.Field("description", builtInTypesDesc) & "}," & _
+            mJson.Q() & "name" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Field("description", "New ASCII control identifier, 1-64 characters; do not reuse an existing control or source member") & "}," & _
+            mJson.Q() & "text" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Field("description", "Optional initial text; maps to Caption for buttons, Label, CheckBox, OptionButton and Frame, and to Text for TextBox and ComboBox; at most 2048 characters; omit for types without a scalar text property, including ProgressBar, Slider, Common Controls, ListBox, PictureBox, Image, Shape, Line, scrollbars, Timer, list boxes, Data and OLE") & "}," & _
+            mJson.Q() & "align" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Q() & "enum" & mJson.Q() & ":[" & mJson.Quote("left") & "," & mJson.Quote("center") & "," & mJson.Quote("right") & "]," & mJson.Field("description", "Horizontal placement relative to the form width, computed by the add-in. Omit left when using it") & "}," & _
+            mJson.Q() & "margin" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & mJson.Field("description", "Pixels from the aligned edge; default 8") & "}," & _
+            mJson.Q() & "row" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & mJson.Field("description", "Vertical band inside the form, 0-based from the top; the control is centred in it. Omit top when using it") & "}," & _
+            mJson.Q() & "rows" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & mJson.Field("description", "How many bands the form height is divided into; default 8") & "}," & _
+            mJson.Q() & "children" & mJson.Q() & ":{" & mJson.Field("type", "array") & "," & mJson.Field("description", "Only for Frame: 1-8 direct child controls (any supported type except Frame, no nested children). Use left/top/width/height (or align/row with width/height, computed relative to the Frame), or x1/y1/x2/y2 for Line, with optional text.") & "," & _
+                mJson.Q() & "items" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & mJson.Q() & "properties" & mJson.Q() & ":{" & _
+                    mJson.Q() & "type" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Field("description", "Any supported control type except Frame") & "}," & _
+                    mJson.Q() & "name" & mJson.Q() & ":{" & mJson.Field("type", "string") & "}," & _
+                    mJson.Q() & "text" & mJson.Q() & ":{" & mJson.Field("type", "string") & "}," & _
+                    mJson.Q() & "align" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Q() & "enum" & mJson.Q() & ":[" & mJson.Quote("left") & "," & mJson.Quote("center") & "," & mJson.Quote("right") & "]}," & _
+                    mJson.Q() & "margin" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "row" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "rows" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "left" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & mJson.Field("description", "Left edge in pixels relative to the Frame; 0..8192. Omit when align gives the position or for Line") & "}," & _
+                    mJson.Q() & "top" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & mJson.Field("description", "Top edge in pixels relative to the Frame; 0..8192. Omit when row gives the position or for Line") & "}," & _
+                    mJson.Q() & "width" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "height" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "x1" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "y1" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "x2" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}," & _
+                    mJson.Q() & "y2" & mJson.Q() & ":{" & mJson.Field("type", "integer") & "}" & _
+                "}," & mJson.Q() & "required" & mJson.Q() & ":[" & mJson.Quote("type") & "," & mJson.Quote("name") & "]," & mJson.BoolField("additionalProperties", False) & "}," & _
+                mJson.NumberField("minItems", 1) & "," & mJson.NumberField("maxItems", 8) & "}"
+        Dim key As Variant
+        For Each key In Array("left", "top", "width", "height")
+            props = props & "," & mJson.Q() & CStr(key) & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & _
+                mJson.Field("description", "Pixel units; left/top 0-8192, width/height 1-4096. Omit for Line.") & "}"
+        Next
+        For Each key In Array("x1", "y1", "x2", "y2")
+            props = props & "," & mJson.Q() & CStr(key) & mJson.Q() & ":{" & mJson.Field("type", "integer") & "," & _
+                mJson.Field("description", "Line endpoint in px, 0-8192; only for type Line, requires x1<x2 and y1<=y2") & "}"
+        Next
+        ' props now holds the exact shape of ONE root control (every field this
+        ' tool itself takes, except "controls"). Capture it before adding
+        ' "controls", so each batch item is offered the same shape: a batch
+        ' item may itself be a Frame with children, but never a nested
+        ' "controls" array -- the host rejects that as an unknown field.
+        Dim itemProps As String = props
+        props = props & "," & mJson.Q() & "controls" & mJson.Q() & ":{" & mJson.Field("type", "array") & "," & _
+            mJson.Field("description", "Create several ROOT controls in this ONE call instead of one add_form_control call per control, 1-8 items. Each item takes the exact same fields as this tool's own top-level control (type, name, optional text/align/margin/row/rows, the matching geometry, and children when its type is Frame). When controls is given, every top-level field on this call OTHER than controls is rejected: either describe a single control at the top level, or put every control -- including a single one -- inside controls, never both.") & "," & _
+            mJson.Q() & "items" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & _
+                mJson.Q() & "properties" & mJson.Q() & ":{" & itemProps & "}," & _
+                mJson.Q() & "required" & mJson.Q() & ":[" & mJson.Quote("type") & "," & mJson.Quote("name") & "]," & mJson.BoolField("additionalProperties", False) & _
+            "}," & _
+            mJson.NumberField("minItems", 1) & "," & mJson.NumberField("maxItems", 8) & "}"
+        WriteToolDef = "{" & mJson.Field("type", "function") & "," & mJson.Q() & "function" & mJson.Q() & ":{" & _
+            mJson.Field("name", "add_form_control") & "," & _
+            mJson.Field("description", "Create ONE real design-time control, or several at once via controls (1-8 ROOT controls in one call; still a single read_form snapshot, a single Undo point and a single fresh-compilation check), in the exact form returned by the latest read_form. The host checks that source and layout are unchanged, consumes that snapshot and commits native Undo. Calls in a response are executed serially. Include an explicit read_form before each form mutation (one read_form per add_form_control call, whether it adds one control or a whole controls batch); the host never invents a snapshot for the batch. The add-in then saves and checks fresh compilation. Read the form again before another addition. No runtime Controls.Add or arbitrary JS is accepted. Give the position EITHER in pixels (left and top) OR by meaning: align (left, center or right, relative to the form width) with an optional margin, and/or row (a band inside the form, 0-based, with rows bands, default 8). Prefer the meaning when you are not sure of the pixels: the add-in computes them against the real form size. Explicit left and top win over the meaning. Prefer controls whenever more than one ROOT control is needed in this turn: it replaces several read_form/add_form_control round trips with one.") & "," & _
+            mJson.Q() & "parameters" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & _
+            mJson.Q() & "properties" & mJson.Q() & ":{" & props & "}," & _
+            mJson.BoolField("additionalProperties", False) & "}}}"
+    End Function
+
+    ' Task B: edit ONE scalar property of an EXISTING control, located by name.
+    ' Identity fields (Name/Index/TabIndex/_clsid/_className/_children), arrays,
+    ' media and font aggregates are deliberately absent.
+    ' Removes ONE control from the form last returned by read_form. The
+    ' designer change is native (the host's own delete path, with its undo
+    ' point and its compiler round trip). The .twin SOURCE is not rewritten
+    ' here: the tool result names the member declaration and the event
+    ' handlers that still mention the control, so the model can remove them
+    ' with the code tools.
+    Public Function RemoveToolDef() As String
+        RemoveToolDef = "{" & mJson.Field("type", "function") & "," & mJson.Q() & "function" & mJson.Q() & ":{" & _
+            mJson.Field("name", "remove_form_control") & "," & _
+            mJson.Field("description", "Remove ONE existing control from the form last returned by read_form. Give the exact ASCII name of the control. The control disappears from the designer and from the saved form. The .twin source is NOT rewritten: the result names the member declaration and event handlers that still mention it, and those are removed with the code tools (replace_text). Calls execute serially; include an explicit read_form before this mutation. The form itself cannot be removed. The host consumes the snapshot, commits native Undo, saves and checks fresh compilation.") & "," & _
+            mJson.Q() & "parameters" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & _
+            mJson.Q() & "properties" & mJson.Q() & ":{" & _
+                mJson.Q() & "name" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Field("description", "Exact existing control name, 1-64 ASCII characters") & "}}," & _
+            mJson.Q() & "required" & mJson.Q() & ":[" & mJson.Quote("name") & "]," & _
+            mJson.BoolField("additionalProperties", False) & "}}}"
+    End Function
+
+    Public Function EditToolDef() As String
+        EditToolDef = "{" & mJson.Field("type", "function") & "," & mJson.Q() & "function" & mJson.Q() & ":{" & _
+            mJson.Field("name", "set_form_property") & "," & _
+            mJson.Field("description", "Change ONE property of an existing control in the form last returned by read_form. Locate the control by its exact ASCII name. Editable: Caption, Text (string), Visible, Enabled, FontBold, FontItalic, FontUnderline (boolean), BackColor, ForeColor (signed 32-bit OLE color), FontName (string), FontSize (number, points), Alignment (vbLeftJustify / vbRightJustify / vbCenter), BorderStyle (vbNoBorder / vbFixedSingleBorder). A font, alignment or border property can only be used on a control that actually declares it. Calls execute serially; include an explicit read_form before this mutation. Identity fields, geometry, arrays and media cannot be edited here. The host consumes the snapshot, commits native Undo, saves and checks fresh compilation.") & "," & _
+            mJson.Q() & "parameters" & mJson.Q() & ":{" & mJson.Field("type", "object") & "," & _
+            mJson.Q() & "properties" & mJson.Q() & ":{" & _
+                mJson.Q() & "name" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Field("description", "Exact existing control name, 1-64 ASCII characters") & "}," & _
+                mJson.Q() & "property" & mJson.Q() & ":{" & mJson.Field("type", "string") & "," & mJson.Q() & "enum" & mJson.Q() & ":[" & mJson.Quote("Caption") & "," & mJson.Quote("Text") & "," & mJson.Quote("Visible") & "," & mJson.Quote("Enabled") & "," & mJson.Quote("BackColor") & "," & mJson.Quote("ForeColor") & "," & mJson.Quote("FontName") & "," & mJson.Quote("FontSize") & "," & mJson.Quote("FontBold") & "," & mJson.Quote("FontItalic") & "," & mJson.Quote("FontUnderline") & "," & mJson.Quote("Alignment") & "," & mJson.Quote("BorderStyle") & "]}," & _
+                mJson.Q() & "value" & mJson.Q() & ":{" & mJson.Field("description", "New value: string for Caption/Text/FontName, boolean for Visible/Enabled/FontBold/FontItalic/FontUnderline, signed integer OLE color for BackColor/ForeColor, number for FontSize (points), string for Alignment (vbLeftJustify/vbRightJustify/vbCenter) and BorderStyle (vbNoBorder/vbFixedSingleBorder)") & "}" & _
+            "}," & mJson.Q() & "required" & mJson.Q() & ":[" & mJson.Quote("name") & "," & mJson.Quote("property") & "," & mJson.Quote("value") & "]," & _
+            mJson.BoolField("additionalProperties", False) & "}}}"
+    End Function
+
+    Public Function BeginOperation(ByVal host As Host, ByVal requestBox As HtmlElement, _
+                          ByVal call As AiToolCall, ByVal expectedProject As String, _
+                          ByVal snapshot As String, ByVal readPath As String, _
+                          ByVal readText As String, ByVal actionBaseline As String) As Boolean
+        On Error GoTo Failed
+        Cancel
+        mLastFailure = ""
+        If host Is Nothing Then Err.Raise 5, , "there is no IDE host"
+        If host.CurrentProject Is Nothing Then Err.Raise 5, , "there is no current project"
+        If requestBox Is Nothing Then Err.Raise 5, , "the form bridge is unavailable"
+        If call Is Nothing Then Err.Raise 5, , "missing form tool call"
+        If Key(host.CurrentProject.Path) <> Key(expectedProject) Then Err.Raise 5, , "the current project changed"
+        mOperation = LCase$(call.Name)
+        If mOperation <> "read_form" And mOperation <> "add_form_control" And mOperation <> "set_form_property" And mOperation <> "remove_form_control" Then Err.Raise 5, , "unknown form operation"
+        If Len(call.Arguments) > 8192 Then Err.Raise 5, , "form arguments are too long"
+        ' Do not parse model JSON with mJson here. Its legacy parser is
+        ' intentionally small and accepts malformed tails; the page bridge
+        ' performs strict JSON.parse plus duplicate/unknown-key/type checks.
+        ' The native host prefers the model's explicit path, then the active
+        ' code editor, then a companion .twin of any OPEN form designer, then
+        ' the last read path. An unresolvable read_form must fail here with a
+        ' clear message (fed back to the model) instead of sending an empty
+        ' sourcePath that the page can only reject as "invalid source path".
+        Dim requested As String
+        Dim sourcePath As String
+        ' The page publishes its readiness (including the .twin sources of every
+        ' OPEN form designer) in the request box title. Parse it before the
+        ' path resolution so the fallback can use it.
+        Dim ready As JsonValue
+        Set ready = mJson.Parse(CStr(requestBox.Properties.title))
+        Dim schema As Long, epoch As String, projectPath As String, bridgeError As String
+        If Not ReadCount(ready, "schema", schema) Then Err.Raise 5, , "the form bridge is not ready"
+        If schema <> 1 Then Err.Raise 5, , "unsupported form bridge schema"
+        If Not ReadStringValue(ready, "epoch", epoch) Then Err.Raise 5, , "missing form bridge identity"
+        If Len(epoch) = 0 Then Err.Raise 5, , "empty form bridge identity"
+        If Not ReadStringValue(ready, "project", projectPath) Then Err.Raise 5, , "missing form bridge project"
+        If Key(projectPath) <> Key(expectedProject) Then Err.Raise 5, , "the form bridge belongs to another project"
+        If Not ReadStringValue(ready, "error", bridgeError) Then Err.Raise 5, , "missing form bridge error state"
+        If Len(bridgeError) > 0 Then Err.Raise 5, , bridgeError
+        If mOperation = "remove_form_control" Then
+            If Len(snapshot) = 0 Then Err.Raise 5, , "call read_form before removing a control"
+            If Len(readText) = 0 Then Err.Raise 5, , "the companion source has not been read"
+        End If
+        If mOperation = "read_form" Then
+            requested = PathArgumentOf(call.Arguments)
+            If Len(requested) > 0 Then
+                sourcePath = mContext.ProjectSourcePath(host, requested)
+                If Len(sourcePath) = 0 Then Err.Raise 5, , "requested path is not a .twin in this project's Sources folder: " & requested
+            End If
+            If Len(sourcePath) = 0 Then
+                Dim editor As CodeEditor
+                Set editor = mContext.ActiveCodeEditor(host)
+                If Not editor Is Nothing Then sourcePath = mContext.ProjectSourcePath(host, editor.Path)
+            End If
+            If Len(sourcePath) = 0 Then sourcePath = CompanionTwinOfOpenDesigner(host)
+            If Len(sourcePath) = 0 Then
+                Dim openDesigners As String = OpenDesignerSourcesOf(ready)
+                If Len(openDesigners) > 0 Then sourcePath = mContext.ProjectSourcePath(host, openDesigners)
+            End If
+            If Len(sourcePath) = 0 Then sourcePath = mContext.ProjectSourcePath(host, readPath)
+            If Len(sourcePath) = 0 Then Err.Raise 5, , "没有可用源码：请确认该窗体所在工程已在 IDE 打开（设计器或 .twin 编辑器），或让模型在 read_form 里给出正确的 Sources 路径。"
+        Else
+            If Len(snapshot) = 0 Then Err.Raise 5, , "call read_form before changing the form"
+            If Len(readText) = 0 Then Err.Raise 5, , "the companion source has not been read"
+            sourcePath = mContext.ProjectSourcePath(host, readPath)
+            If Len(sourcePath) = 0 Then Err.Raise 5, , "the source is outside this project's writable Sources folder"
+            If LCase$(Right$(sourcePath, 5)) <> ".twin" Then Err.Raise 5, , "a native form needs a .twin companion source"
+        End If
+        Set mProject = host.CurrentProject
+        Set mRequestBox = requestBox
+        mProjectPath = expectedProject
+        mEpoch = epoch
+        mSequence = mSequence + 1
+        mStarted = GetTickCount64()
+        mRequestId = CStr(mStarted) & "-" & CStr(mSequence)
+        ' The page refuses a read_form that carries a snapshot token
+        ' ("read_form does not accept a snapshot token"), so a second
+        ' read_form in a row would fail and the model could stall on a
+        ' rejected call. A read never consumes a snapshot: send none.
+        Dim sentSnapshot As String = snapshot
+        If mOperation = "read_form" Then sentSnapshot = ""
+        requestBox.Properties.value = "{" & mJson.NumberField("schema", 1) & "," & _
+            mJson.Field("id", mRequestId) & "," & mJson.Field("epoch", epoch) & "," & _
+            mJson.Field("project", expectedProject) & "," & mJson.Field("op", mOperation) & "," & _
+            mJson.Field("sourcePath", sourcePath) & "," & mJson.Field("snapshot", sentSnapshot) & "," & _
+            mJson.Field("actionBaseline", actionBaseline) & "," & mJson.Field("arguments", call.Arguments) & "}"
+        BeginOperation = True
+        Exit Function
+    Failed:
+        mLastFailure = "form operation could not start: " & Err.Description
+        Cancel
+    End Function
+
+    ' Extracts the optional top-level string "path" from the model's tool
+    ' arguments. Bounded and read-only: the page still strict-validates the
+    ' whole arguments object and re-checks the resolved path against the
+    ' captured project tree, so a loose local parse cannot forge a target.
+    Private Function PathArgumentOf(ByVal arguments As String) As String
+        On Error GoTo Failed
+        If Len(arguments) = 0 Or Len(arguments) > 8192 Then Exit Function
+        Dim root As JsonValue
+        Set root = mJson.Parse(arguments)
+        If root Is Nothing Then Exit Function
+        Dim node As JsonValue
+        Set node = mJson.At(root, "path")
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "string" Then Exit Function
+        If Len(node.Str) = 0 Or Len(node.Str) > 2048 Then Exit Function
+        PathArgumentOf = node.Str
+        Exit Function
+    Failed:
+    End Function
+
+    ' Maps any OPEN form-designer editor to its companion .twin source path.
+    ' Covers the common case where the user is looking at the designer and
+    ' the code editor is not the first entry of ActiveEditors.
+    Public Function CompanionTwinOfOpenDesigner(ByVal host As Host) As String
+        On Error GoTo Failed
+        If host Is Nothing Then Exit Function
+        Dim i As Long
+        For i = 1 To host.ActiveEditors.Count
+            Dim editor As Object
+            Set editor = host.ActiveEditors(i - 1)
+            If Not editor Is Nothing Then
+                If Not (TypeOf editor Is CodeEditor) Then
+                    Dim designerPath As String
+                    designerPath = editor.Path
+                    If Len(designerPath) > 0 Then
+                        If LCase$(Right$(designerPath, 7)) = ".tbform" Then
+                            Dim twin As String
+                            twin = Left$(designerPath, Len(designerPath) - 7) & ".twin"
+                            CompanionTwinOfOpenDesigner = mContext.ProjectSourcePath(host, twin)
+                            If Len(CompanionTwinOfOpenDesigner) > 0 Then Exit Function
+                        End If
+                    End If
+                End If
+            End If
+        Next
+        Exit Function
+    Failed:
+    End Function
+
+    ' The page publishes the .twin sources of every OPEN form designer in
+    ' the readiness payload (fs.tree based; the native editor list cannot be
+    ' searched for designers in BETA1045). Returns the first one.
+    Private Function OpenDesignerSourcesOf(ByVal ready As JsonValue) As String
+        On Error GoTo Failed
+        Dim node As JsonValue
+        Set node = mJson.At(ready, "openDesigners")
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "array" Then Exit Function
+        Dim i As Long
+        For i = 1 To node.Items.Count
+            Dim item As JsonValue = node.Items(i)
+            If item Is Nothing Then Exit For
+            If item.Kind <> "string" Then Exit For
+            If Len(item.Str) > 0 Then
+                OpenDesignerSourcesOf = item.Str
+                Exit Function
+            End If
+        Next
+        Exit Function
+    Failed:
+    End Function
+
+    ' The .twin source of a form designer that is currently OPEN, read from
+    ' the page readiness payload (the project-tree based list the page
+    ' publishes). Returns "" when no designer is open. The native
+    ' ActiveEditors list is NOT usable for this: BETA1045 does not expose the
+    ' designer's Path there.
+    Public Function OpenDesignerSource(ByVal requestBox As HtmlElement) As String
+        On Error GoTo Failed
+        If requestBox Is Nothing Then Exit Function
+        Dim ready As JsonValue
+        Set ready = mJson.Parse(CStr(requestBox.Properties.title))
+        OpenDesignerSource = OpenDesignerSourcesOf(ready)
+        Exit Function
+    Failed:
+    End Function
+
+    Public Function LastFailure() As String
+        LastFailure = mLastFailure
+    End Function
+
+    Public Function Poll(ByVal host As Host, ByVal stateBox As HtmlElement) As FormToolResult
+        On Error GoTo Failed
+        If Len(mRequestId) = 0 Then Exit Function
+        If GetTickCount64() - mStarted >= TIMEOUT_MS Then Err.Raise 5, , "request timeout; no further operation will run automatically"
+        If host Is Nothing Then Err.Raise 5, , "the IDE host disappeared"
+        If host.CurrentProject Is Nothing Then Err.Raise 5, , "the project closed"
+        If Not host.CurrentProject Is mProject Then Err.Raise 5, , "the project instance changed"
+        If Key(host.CurrentProject.Path) <> Key(mProjectPath) Then Err.Raise 5, , "the project path changed"
+        If stateBox Is Nothing Then Err.Raise 5, , "the form response bridge disappeared"
+        Dim raw As String
+        raw = CStr(stateBox.Properties.value)
+        If Len(raw) = 0 Then Exit Function
+        Dim root As JsonValue
+        Set root = mJson.Parse(raw)
+        Dim requestId As String
+        If Not ReadStringValue(root, "id", requestId) Then Err.Raise 5, , "invalid form response identity"
+        If requestId <> mRequestId Then Exit Function
+        Dim schema As Long, epoch As String, projectPath As String, done As Boolean
+        If Not ReadCount(root, "schema", schema) Then Err.Raise 5, , "missing form response schema"
+        If schema <> 1 Then Err.Raise 5, , "unsupported form response schema"
+        If Not ReadStringValue(root, "epoch", epoch) Then Err.Raise 5, , "missing form response epoch"
+        If epoch <> mEpoch Then Err.Raise 5, , "the form bridge restarted"
+        If Not ReadStringValue(root, "project", projectPath) Then Err.Raise 5, , "missing form response project"
+        If Key(projectPath) <> Key(mProjectPath) Then Err.Raise 5, , "the response belongs to another project"
+        If Not ReadBool(root, "done", done) Then Err.Raise 5, , "missing form completion state"
+        If Not done Then Exit Function
+        Dim out As FormToolResult
+        Set out = New FormToolResult
+        Dim formValueFailure As String
+        If Not ReadStringValue(root, "error", formValueFailure) Then Err.Raise 5, , "missing form error state"
+        Dim formValueText As String
+        If Not ReadStringValue(root, "text", formValueText) Then Err.Raise 5, , "missing form result text"
+        Dim formValueReadOk As Boolean
+        If Not ReadBool(root, "readOk", formValueReadOk) Then Err.Raise 5, , "missing form read state"
+        Dim formValueWrote As Boolean
+        If Not ReadBool(root, "wrote", formValueWrote) Then Err.Raise 5, , "missing form write state"
+        Dim formValueNeedsRead As Boolean
+        If Not ReadBool(root, "needsRead", formValueNeedsRead) Then Err.Raise 5, , "missing form snapshot state"
+        Dim formValueSnapshot As String
+        If Not ReadStringValue(root, "snapshot", formValueSnapshot) Then Err.Raise 5, , "missing form snapshot"
+        Dim formValueSourcePath As String
+        If Not ReadStringValue(root, "sourcePath", formValueSourcePath) Then Err.Raise 5, , "missing companion path"
+        Dim formValueSourceText As String
+        If Not ReadStringValue(root, "sourceText", formValueSourceText) Then Err.Raise 5, , "missing companion text"
+        Dim formValueFormPath As String
+        If Not ReadStringValue(root, "formPath", formValueFormPath) Then Err.Raise 5, , "missing form path"
+        Dim formValueFormText As String
+        If Not ReadStringValue(root, "formText", formValueFormText) Then Err.Raise 5, , "missing form text"
+        out.Failure = formValueFailure
+        out.Text = formValueText
+        out.ReadOk = formValueReadOk
+        out.Wrote = formValueWrote
+        ' Soft failure requires an explicit page proof, never the default
+        ' False value of Wrote after malformed/timeout/unknown responses.
+        Dim recoverableProof As Boolean
+        If ReadBool(root, "recoverable", recoverableProof) Then
+            out.Recoverable = recoverableProof And Not formValueWrote And Len(formValueFailure) > 0
+        End If
+        out.NeedsRead = formValueNeedsRead
+        out.Snapshot = formValueSnapshot
+        out.SourcePath = formValueSourcePath
+        out.SourceText = formValueSourceText
+        out.FormPath = formValueFormPath
+        out.FormText = formValueFormText
+        If Len(out.Failure) = 0 Then
+            If mOperation = "read_form" Then
+                If Not out.ReadOk Then Err.Raise 5, , "the designer read was not confirmed"
+                If Len(out.Snapshot) = 0 Then Err.Raise 5, , "the designer snapshot is empty"
+                If out.Wrote Then Err.Raise 5, , "a read unexpectedly reports a mutation"
+            Else
+                If Not out.Wrote Then Err.Raise 5, , "the form change was not confirmed"
+            End If
+            If Len(mContext.ProjectSourcePath(host, out.SourcePath)) = 0 Then Err.Raise 5, , "the response source is outside the project"
+            If Len(out.SourceText) = 0 Then Err.Raise 5, , "the companion source returned empty text"
+            If Key(out.FormPath) <> Key(Left$(out.SourcePath, Len(out.SourcePath) - 5) & ".tbform") Then Err.Raise 5, , "the response is for another form"
+            If Len(out.FormText) = 0 Then Err.Raise 5, , "the form snapshot returned empty text"
+        End If
+        Cancel
+        Set Poll = out
+        Exit Function
+    Failed:
+        Dim failure As FormToolResult
+        Set failure = New FormToolResult
+        failure.Failure = "form operation could not be verified: " & Err.Description
+        If mOperation = "add_form_control" Then failure.Failure = failure.Failure & "; the control may already exist: inspect the designer before retrying"
+        If mOperation = "set_form_property" Then failure.Failure = failure.Failure & "; the property may already be changed: inspect the designer before retrying"
+        If mOperation = "remove_form_control" Then failure.Failure = failure.Failure & "; the control may already have been removed: inspect the designer before retrying"
+        failure.NeedsRead = True
+        Cancel
+        Set Poll = failure
+    End Function
+
+    Public Sub Cancel()
+        On Error GoTo ReleaseState
+        If Not mRequestBox Is Nothing Then mRequestBox.Properties.value = ""
+    ReleaseState:
+        mRequestId = ""
+        Set mRequestBox = Nothing
+        Set mProject = Nothing
+    End Sub
+
+    Private Function Key(ByVal value As String) As String
+        Key = LCase$(Replace$(value, "\", "/"))
+    End Function
+
+    Private Function ReadStringValue(ByVal root As JsonValue, ByVal name As String, ByRef value As String) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, name)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "string" Then Exit Function
+        value = node.Str
+        ReadStringValue = True
+    End Function
+
+    Private Function ReadBool(ByVal root As JsonValue, ByVal name As String, ByRef value As Boolean) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, name)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "bool" Then Exit Function
+        value = node.Flag
+        ReadBool = True
+    End Function
+
+    Private Function ReadCount(ByVal root As JsonValue, ByVal name As String, ByRef value As Long) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, name)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "number" Then Exit Function
+        If node.Num < 0 Or node.Num > 2147483647# Then Exit Function
+        If node.Num <> Fix(node.Num) Then Exit Function
+        value = CLng(node.Num)
+        ReadCount = True
+    End Function
+End Module

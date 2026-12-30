@@ -1,0 +1,47 @@
+{
+ "configuration.inherits": "Defaults",
+ "project.appTitle": "TbAi",
+ "project.buildPath": "${SourcePath}\\Build\\${ProjectName}_${Architecture}.${FileExtension}",
+ "project.buildType": "Standard DLL",
+ "project.description": "An AI assistant for twinBASIC: ask a question about the code in the editor, and put the answer into the code.",
+ "project.exportPathIsV2": true,
+ "project.id": "{7B2A1C64-3D5E-4F81-9A20-8C4E6D1F2B93}",
+ "project.name": "TbAi",
+ "project.optionExplicit": true,
+ "project.references": [
+  {
+   "id": "{00020430-0000-0000-C000-000000000046}",
+   "lcid": 0,
+   "name": "OLE Automation",
+   "path32": "C:\\Windows\\SysWOW64\\stdole2.tlb",
+   "path64": "C:\\Windows\\System32\\stdole2.tlb",
+   "versionMajor": 2,
+   "versionMinor": 0
+  },
+  {
+   "id": "{99DEC38C-75F6-4488-8EE7-2D52D83881D2}",
+   "isCompilerPackage": true,
+   "licence": "MIT",
+   "name": "[COMPILER PACKAGE] twinBASIC IDE Extensibility Package",
+   "path32": "",
+   "path64": "",
+   "publisher": "TWINBASIC-COMPILER",
+   "symbolId": "tbIDE",
+   "versionBuild": 0,
+   "versionMajor": 0,
+   "versionMinor": 0,
+   "versionRevision": 1
+  }
+ ],
+ "project.settingsVersion": 1,
+ "project.versionAutoIncrement": "None",
+ "project.versionBuild": 0,
+ "project.versionMajor": 0,
+ "project.versionMinor": 4,
+ "project.versionRevision": 60,
+ "project.warnings": {
+  "errors": [],
+  "ignored": []
+ },
+ "runtime.useUnicodeStandardLibrary": true
+}

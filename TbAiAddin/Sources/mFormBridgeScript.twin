@@ -1,0 +1,1322 @@
+' Generated from FormBridge.js by implement-form-030.mjs --generate; do not edit.
+Option Explicit
+Public Module mFormBridgeScript
+    Public Function BridgeScript() As String
+        Dim js As String
+        js = js & "/* TbAi 0.4.0. Executes inside the pane closure, where root is the shadow root." & vbLf
+        js = js & " * BETA1045+ native references (character offsets in installed BETA1045 ide/main.js):" & vbLf
+        js = js & " * addControl 388353; toolbox add/geometry/image/undo 372412-375200;" & vbLf
+        js = js & " * syncDesignerControlToProperties 375708; undoPoint 423945; serializeForm 344570." & vbLf
+        js = js & " * This bridge NEVER saves, compiles, runs, evaluates model text, or changes IDE options." & vbLf
+        js = js & " * Uses native full-form batch paste; real IDE validation belongs to the parent." & vbLf
+        js = js & " */" & vbLf
+        js = js & "(function formBridge() {" & vbLf
+        js = js & "  'use strict';" & vbLf
+        js = js & "  if (typeof root.__tbaiFormDispose === 'function') root.__tbaiFormDispose();" & vbLf
+        js = js & "  var epoch = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);" & vbLf
+        js = js & "  var dead = false, timer = 0, active = null, grant = null, sequence = 0;" & vbLf
+        js = js & "  var processed = new Map(), MAX_IDS = 2048, DEADLINE = 30000;" & vbLf
+        js = js & "  var MAX_SOURCE = 128 * 1024, MAX_FORM = 1024 * 1024, MAX_CACHE_CHARS = 4 * 1024 * 1024, cacheChars = 0;" & vbLf
+        js = js & "  var GUID = /^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$/i;" & vbLf
+        js = js & "  var FORM_CLSID = '{33AD4F38-6699-11CF-B70C-00AA0060D393}';" & vbLf
+        js = js & "  /* Values verified from installed VB package sources, not runtime ProgIDs or the" & vbLf
+        js = js & "   * obsolete feasibility note (its TextBox/ListBox values were incorrect). */" & vbLf
+        js = js & "  var TYPES = Object.freeze({" & vbLf
+        js = js & "    CommandButton: '{33AD4EF0-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    TextBox: '{33AD4EE0-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    ListBox: '{33AD4F10-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Label: '{33AD4ED8-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    CheckBox: '{33AD4EF8-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    ComboBox: '{33AD4F08-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    OptionButton: '{33AD4F00-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Frame: '{33AD4EE8-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    PictureBox: '{33AD4ED0-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Image: '{33AD4F90-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Shape: '{33AD4F80-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Line: '{33AD4F88-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    HScrollBar: '{33AD4F18-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    VScrollBar: '{33AD4F20-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Timer: '{33AD4F28-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    FileListBox: '{33AD4F60-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    DirListBox: '{33AD4F58-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    DriveListBox: '{33AD4F50-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    Data: '{33AD4FF8-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    OLE: '{33AD5000-6699-11CF-B70C-00AA0060D393}'," & vbLf
+        js = js & "    ProgressBar: '{60728020-5535-491E-BEDE-449A3CDE96EA}'," & vbLf
+        js = js & "    Slider: '{FE755F8E-4EF9-42A4-A88B-B876EF5B4450}'," & vbLf
+        js = js & "    DTPicker: '{02E8FCDC-84BC-4E60-996F-D99678A14604}'," & vbLf
+        js = js & "    ImageList: '{2F75D39C-A8E3-4D5E-844A-252BED31075B}'," & vbLf
+        js = js & "    ListView: '{ED6464B0-4324-4E2E-8A17-83A81F9D48DD}'," & vbLf
+        js = js & "    MonthView: '{1AC604F6-CF3D-4661-BFE3-858DE6449E8C}'," & vbLf
+        js = js & "    TreeView: '{606188C0-9C81-493B-8BDE-02BD49B918C5}'," & vbLf
+        js = js & "    UpDown: '{98E78A9F-2720-4A7F-A320-905436924746}'," & vbLf
+        js = js & "    CheckMark: '{F697BF0A-793B-4BA0-8340-1C3B9E1F4ECB}'," & vbLf
+        js = js & "    QRCode: '{49496C81-371F-4754-B8C0-E0FBF5F42321}'," & vbLf
+        js = js & "    WebView2: '{93B7E07E-6C7F-4758-8E51-4B1B17EC0A62}'" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  var OPTIONAL_PKG_TYPES = Object.freeze({" & vbLf
+        js = js & "    ProgressBar: 1, Slider: 1, DTPicker: 1, ImageList: 1, ListView: 1," & vbLf
+        js = js & "    MonthView: 1, TreeView: 1, UpDown: 1, WebView2: 1" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  var EXCLUDED_TYPES = Object.freeze({" & vbLf
+        js = js & "    Form: 1, MDIForm: 1, Report: 1, UserControl: 1, PropertyPage: 1, Menu: 1, MultiFrame: 1" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  var EXCLUDED_CLSIDS = Object.freeze({" & vbLf
+        js = js & "    '{33AD4F38-6699-11CF-B70C-00AA0060D393}': 1," & vbLf
+        js = js & "    '{33AD4F70-6699-11CF-B70C-00AA0060D393}': 1," & vbLf
+        js = js & "    '{09040293-ECF8-4DEB-B7DE-DB264DC6ABF5}': 1," & vbLf
+        js = js & "    '{33AD5010-6699-11CF-B70C-00AA0060D393}': 1," & vbLf
+        js = js & "    '{33AD5018-6699-11CF-B70C-00AA0060D393}': 1," & vbLf
+        js = js & "    '{33AD4F68-6699-11CF-B70C-00AA0060D393}': 1," & vbLf
+        js = js & "    '{5724D906-E1EE-455E-9FE3-BB322399766F}': 1" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  /* Native type-specific properties, verified from the installed VB package's" & vbLf
+        js = js & "   * serialized .tbform samples and class source. text: 'caption'|'text'|'none'." & vbLf
+        js = js & "   * geom: 'rect' (Left/Top/Width/Height) or 'line' (X1/Y1/X2/Y2). */" & vbLf
+        js = js & "  var TYPE_META = Object.freeze({" & vbLf
+        js = js & "    CommandButton: { text: 'caption' }, TextBox: { text: 'text' }, ListBox: { text: 'none' }," & vbLf
+        js = js & "    Label: { text: 'caption' }, CheckBox: { text: 'caption' }, ComboBox: { text: 'text' }," & vbLf
+        js = js & "    OptionButton: { text: 'caption' }, Frame: { text: 'caption' }," & vbLf
+        js = js & "    PictureBox: { text: 'none' }, Image: { text: 'none' }, Shape: { text: 'none' }, Line: { text: 'none', geom: 'line' }," & vbLf
+        js = js & "    /* The native designer forces system dimensions on some controls regardless" & vbLf
+        js = js & "     * of requested values: invisible controls (Timer, ImageList) to 27x27, scrollbars" & vbLf
+        js = js & "     * and common controls with native edge/step snaps. For these, verify identity +" & vbLf
+        js = js & "     * left/top exactly and require positive native width/height (same as ComboBox). */" & vbLf
+        js = js & "    HScrollBar: { text: 'none', nativeSize: true }, VScrollBar: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    Timer: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    /* The three file/dir/drive list boxes snap Height to whole item rows" & vbLf
+        js = js & "     * (IntegralHeight), so requested Height is not honored verbatim. */" & vbLf
+        js = js & "    FileListBox: { text: 'none', nativeSize: true }, DirListBox: { text: 'none', nativeSize: true }, DriveListBox: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    Data: { text: 'none' }, OLE: { text: 'none' }," & vbLf
+        js = js & "    ProgressBar: { text: 'none', nativeSize: true }, Slider: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    DTPicker: { text: 'none', nativeSize: true }, ImageList: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    MonthView: { text: 'none', nativeSize: true }, UpDown: { text: 'none', nativeSize: true }," & vbLf
+        js = js & "    ListView: { text: 'none' }, TreeView: { text: 'none' }," & vbLf
+        js = js & "    CheckMark: { text: 'none' }, QRCode: { text: 'none' }, WebView2: { text: 'none' }" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  var CAPTION_TYPES = Object.freeze(['CommandButton','Label','CheckBox','OptionButton','Frame']);" & vbLf
+        js = js & "  var TEXT_TYPES = Object.freeze(['TextBox','ComboBox']);" & vbLf
+        js = js & "  /* Task B: strictly bounded scalar property whitelist for editing an EXISTING" & vbLf
+        js = js & "   * control. Identity fields, arrays, media, fonts and geometry scaling are NOT" & vbLf
+        js = js & "   * editable -- they either need .twin source sync or native re-initialization. */" & vbLf
+        js = js & "  var EDIT_PROPS = Object.freeze({" & vbLf
+        js = js & "    Caption: 'string', Text: 'string', Visible: 'boolean', Enabled: 'boolean'," & vbLf
+        js = js & "    BackColor: 'olecolor', ForeColor: 'olecolor'," & vbLf
+        js = js & "    /* Font: the host stores these as plain control properties (measured on" & vbLf
+        js = js & "     * the real IDE), so no source synchronisation is involved. */" & vbLf
+        js = js & "    FontName: 'fontname', FontSize: 'fontsize', FontBold: 'boolean'," & vbLf
+        js = js & "    FontItalic: 'boolean', FontUnderline: 'boolean'," & vbLf
+        js = js & "    /* Alignment: the host's own buttons write 0 (left), 1 (right)," & vbLf
+        js = js & "     * 2 (centre). BorderStyle is the border enum of the VB package. */" & vbLf
+        js = js & "    Alignment: 'alignment', BorderStyle: 'borderstyle'" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  /* Alignment and BorderStyle are enum NAMES in twinBASIC (measured from" & vbLf
+        js = js & "   * the real forms in the IDE's VB package: ""vbLeftJustify"", ""vbCenter""," & vbLf
+        js = js & "   * ""vbNoBorder"", ""vbFixedSingleBorder""), not numbers. */" & vbLf
+        js = js & "  var ALIGNMENT_VALUES = Object.freeze(['vbLeftJustify', 'vbRightJustify', 'vbCenter', 'tbLeftJustify', 'tbRightJustify', 'tbCenter']);" & vbLf
+        js = js & "  var BORDER_STYLE_VALUES = Object.freeze(['vbNoBorder', 'vbFixedSingleBorder', 'vbFixed3DBorder', 'vbFixed3D']);" & vbLf
+        js = js & "  /* The properties a control must actually DECLARE for the edit to be" & vbLf
+        js = js & "   * allowed. The host silently ignores a property the control does not" & vbLf
+        js = js & "   * have, so a global whitelist would make the model believe a change" & vbLf
+        js = js & "   * happened that did not. */" & vbLf
+        js = js & "  var CONTROL_DECLARES = Object.freeze({" & vbLf
+        js = js & "    FontName: 1, FontSize: 1, FontBold: 1, FontItalic: 1, FontUnderline: 1," & vbLf
+        js = js & "    Alignment: 1, BorderStyle: 1" & vbLf
+        js = js & "  });" & vbLf
+        js = js & "  var MAX_PROP_CHARS = 2048;" & vbLf
+        js = js & "  /* Native changeProperty() writes `_propertyChanged_<name>` marker keys onto" & vbLf
+        js = js & "   * control properties; they are internal and must not count as user edits. */" & vbLf
+        js = js & "  function normalizedEdit(value, property) {" & vbLf
+        js = js & "    if (typeof property === 'string' && /^_propertyChanged(WasIPPB)?_/.test(property)) return undefined;" & vbLf
+        js = js & "    if (Array.isArray(value)) return value.map(function (item) { return normalizedEdit(item); }).filter(function (v) { return v !== undefined; });" & vbLf
+        js = js & "    if (object(value)) {" & vbLf
+        js = js & "      var out = Object.create(null);" & vbLf
+        js = js & "      Object.keys(value).sort().forEach(function (key) {" & vbLf
+        js = js & "        if (key === '__lastUpdateMarker' || /^_propertyChanged(WasIPPB)?_/.test(key)) return;" & vbLf
+        js = js & "        out[key] = normalizedEdit(value[key], key);" & vbLf
+        js = js & "      });" & vbLf
+        js = js & "      return out;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return value;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function editSignature(value) { return JSON.stringify(normalizedEdit(value)); }" & vbLf
+        js = js & "  function findControlRows(form, name) {" & vbLf
+        js = js & "    return rows(form).filter(function (r) { return r.control.Name.toLowerCase() === name.toLowerCase(); });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* The live designer table can hold more than one node for a name: the host" & vbLf
+        js = js & "   * allows a duplicated name (its getControlByName returns the first" & vbLf
+        js = js & "   * registered node) and its by-name index can keep a stale entry after a" & vbLf
+        js = js & "   * removal. The captured STATE tree says which control the model means, so" & vbLf
+        js = js & "   * match the live candidates against it: class+geometry first, then class," & vbLf
+        js = js & "   * then name alone (the host's own rule). Returns the picked node plus a" & vbLf
+        js = js & "   * note for the model when the designer really holds several candidates. */" & vbLf
+        js = js & "  function liveControlMatches(stateControl, liveControl) {" & vbLf
+        js = js & "    if (!object(stateControl) || !object(liveControl)) return false;" & vbLf
+        js = js & "    if (String(liveControl._className || '') !== String(stateControl._className || '')) return false;" & vbLf
+        js = js & "    /* A Line has no box: it carries X1/Y1/X2/Y2. Comparing the box would" & vbLf
+        js = js & "     * compare undefined with undefined and call two different lines equal. */" & vbLf
+        js = js & "    if (String(liveControl._className || '') === 'Line') {" & vbLf
+        js = js & "      return liveControl.X1 === stateControl.X1 && liveControl.Y1 === stateControl.Y1 &&" & vbLf
+        js = js & "        liveControl.X2 === stateControl.X2 && liveControl.Y2 === stateControl.Y2;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return liveControl.Left === stateControl.Left && liveControl.Top === stateControl.Top &&" & vbLf
+        js = js & "      liveControl.Width === stateControl.Width && liveControl.Height === stateControl.Height;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function resolveLiveNode(designer, name, stateControl) {" & vbLf
+        js = js & "    var allControls = designer.allControls || [];" & vbLf
+        js = js & "    var candidates = allControls.filter(function (c) { return c.properties && c.properties.Name.toLowerCase() === name.toLowerCase(); });" & vbLf
+        js = js & "    if (candidates.length === 0) return { node: null, note: 'no live node named ' + name };" & vbLf
+        js = js & "    /* The host keeps its own by-name index and acts on its first entry. Pick" & vbLf
+        js = js & "     * the same node so the add-in and the host cannot disagree about which" & vbLf
+        js = js & "     * control was changed. */" & vbLf
+        js = js & "    var indexed = designer.allControlsByLowercaseName && designer.allControlsByLowercaseName[name.toLowerCase()];" & vbLf
+        js = js & "    var hostFirst = Array.isArray(indexed) && indexed.length ? indexed[0] : null;" & vbLf
+        js = js & "    if (candidates.length === 1) {" & vbLf
+        js = js & "      if (hostFirst && candidates.indexOf(hostFirst) < 0) {" & vbLf
+        js = js & "        return { node: candidates[0], note: 'the designer index and its control table disagree about ' + name };" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return { node: candidates[0], note: '' };" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var exact = candidates.filter(function (c) { return liveControlMatches(stateControl, c.properties); });" & vbLf
+        js = js & "    var pool = exact.length ? exact : candidates.filter(function (c) { return c.properties._className === stateControl._className; });" & vbLf
+        js = js & "    if (!pool.length) pool = candidates;" & vbLf
+        js = js & "    var picked = pool[0];" & vbLf
+        js = js & "    if (hostFirst && pool.indexOf(hostFirst) >= 0) picked = hostFirst;" & vbLf
+        js = js & "    var note = '';" & vbLf
+        js = js & "    if (exact.length > 1) {" & vbLf
+        js = js & "      note = 'the designer lists ' + exact.length + ' registrations of ' + name + '; the one the designer itself uses was changed';" & vbLf
+        js = js & "    } else if (!exact.length && pool.length > 1) {" & vbLf
+        js = js & "      note = 'several controls share the name ' + name + '; the one the designer itself uses was changed';" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return { node: picked, note: note };" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* The control a removal targets: it must exist exactly once in the" & vbLf
+        js = js & "   * captured form, and it must not be the form itself. */" & vbLf
+        js = js & "  function checkRemoveTarget(args, saved) {" & vbLf
+        js = js & "    keys(args, ['name'], []);" & vbLf
+        js = js & "    need(typeof args.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(args.name), 'invalid control name');" & vbLf
+        js = js & "    var found = findControlRows(saved.designer.state.item.form, args.name);" & vbLf
+        js = js & "    need(found.length === 1, 'target control must exist exactly once (found ' + found.length + ')');" & vbLf
+        js = js & "    need(String(found[0].control._className || '') !== 'Form', 'the form itself cannot be removed');" & vbLf
+        js = js & "    return found[0].control;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  /* The live designer node for a control name (the real control, with the" & vbLf
+        js = js & "   * host's defaults), or null when it cannot be found. */" & vbLf
+        js = js & "  function liveNodeOf(saved, name) {" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      var designer = saved && saved.designer;" & vbLf
+        js = js & "      var all = designer && designer.allControls;" & vbLf
+        js = js & "      if (!Array.isArray(all)) return null;" & vbLf
+        js = js & "      var lower = String(name).toLowerCase();" & vbLf
+        js = js & "      for (var i = 0; i < all.length; i++) {" & vbLf
+        js = js & "        var c = all[i];" & vbLf
+        js = js & "        if (c && c.properties && String(c.properties.Name || '').toLowerCase() === lower) return c;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return null;" & vbLf
+        js = js & "    } catch (error) { return null; }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function checkEditProp(args, saved) {" & vbLf
+        js = js & "    keys(args, ['name', 'property', 'value'], ['name', 'property', 'value']);" & vbLf
+        js = js & "    need(typeof args.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(args.name), 'invalid control name');" & vbLf
+        js = js & "    need(typeof args.property === 'string' && own(EDIT_PROPS, args.property), 'unsupported or read-only property');" & vbLf
+        js = js & "    var kind = EDIT_PROPS[args.property], v = args.value;" & vbLf
+        js = js & "    if (kind === 'string') need(typeof v === 'string' && v.length <= MAX_PROP_CHARS, 'value must be a string of at most ' + MAX_PROP_CHARS + ' characters');" & vbLf
+        js = js & "    else if (kind === 'boolean') need(typeof v === 'boolean', 'value must be a boolean');" & vbLf
+        js = js & "    else if (kind === 'olecolor') need(Number.isInteger(v) && v >= -2147483648 && v <= 2147483647, 'value must be a signed 32-bit OLE color');" & vbLf
+        js = js & "    else if (kind === 'fontname') need(typeof v === 'string' && v.length > 0 && v.length <= MAX_PROP_CHARS, 'value must be a font name of at most ' + MAX_PROP_CHARS + ' characters');" & vbLf
+        js = js & "    else if (kind === 'fontsize') need(typeof v === 'number' && isFinite(v) && v > 0 && v <= 400, 'value must be a font size in points (0 < size <= 400)');" & vbLf
+        js = js & "    else if (kind === 'alignment') need(typeof v === 'string' && ALIGNMENT_VALUES.indexOf(v) >= 0, 'value must be one of: ' + ALIGNMENT_VALUES.join(', '));" & vbLf
+        js = js & "    else if (kind === 'borderstyle') need(typeof v === 'string' && BORDER_STYLE_VALUES.indexOf(v) >= 0, 'value must be one of: ' + BORDER_STYLE_VALUES.join(', '));" & vbLf
+        js = js & "    var found = findControlRows(saved.designer.state.item.form, args.name);" & vbLf
+        js = js & "    need(found.length === 1, 'target control must exist exactly once (found ' + found.length + ')');" & vbLf
+        js = js & "    /* Whether the control HAS the property is asked of the LIVE node: the" & vbLf
+        js = js & "     * state tree only carries the values that were written, so a control" & vbLf
+        js = js & "     * whose font was never touched has no FontName key there. The live node" & vbLf
+        js = js & "     * holds the host's defaults and is what changeProperty consumes. */" & vbLf
+        js = js & "    var liveNode = liveNodeOf(saved, args.name);" & vbLf
+        js = js & "    var declared = own(found[0].control, args.property);" & vbLf
+        js = js & "    if (!declared && liveNode && liveNode.properties) {" & vbLf
+        js = js & "      declared = own(liveNode.properties, args.property) || own(liveNode.properties, '__editor_' + args.property);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    need(declared, 'property does not exist on the target control');" & vbLf
+        js = js & "    return found[0].control;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function editValueEquals(ctl, property, value) { return ctl[property] === value; }" & vbLf
+        js = js & "  /* Children are a depth-1, bounded, structured whitelist -- never arbitrary" & vbLf
+        js = js & "   * designer JSON. A child may not itself be a container or carry children. */" & vbLf
+        js = js & "  var CHILD_TYPES = Object.freeze(['CommandButton', 'TextBox', 'ListBox', 'Label', 'CheckBox', 'ComboBox', 'OptionButton'," & vbLf
+        js = js & "    'PictureBox', 'Image', 'Shape', 'Line', 'HScrollBar', 'VScrollBar', 'Timer', 'FileListBox', 'DirListBox', 'DriveListBox', 'Data', 'OLE']);" & vbLf
+        js = js & "  var MAX_CHILDREN = 8;" & vbLf
+        js = js & "  /* Top-level batch: add_form_control may create several ROOT controls in one" & vbLf
+        js = js & "   * call via the ""controls"" array, instead of one call per control. */" & vbLf
+        js = js & "  var MAX_BATCH = 8;" & vbLf
+        js = js & "  function need(ok, message) { if (!ok) { var error = new Error(message); error.tbaiValidation = true; throw error; } }" & vbLf
+        js = js & "  function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }" & vbLf
+        js = js & "  function own(value, key) { return Object.prototype.hasOwnProperty.call(value, key); }" & vbLf
+        js = js & "  function diskKey(value) { return String(value).replace(/\\/g, '/').toLowerCase(); }" & vbLf
+        js = js & "  function pathKey(value) { return String(value).replace(/^twinbasic:/i, '').toLowerCase(); }" & vbLf
+        js = js & "  function uint(value) { return Number.isSafeInteger(value) && value >= 0; }" & vbLf
+        js = js & "  function keys(value, allowed, required) {" & vbLf
+        js = js & "    need(object(value), 'expected a JSON object');" & vbLf
+        js = js & "    Object.keys(value).forEach(function (key) { need(allowed.indexOf(key) >= 0, 'unknown field: ' + key); });" & vbLf
+        js = js & "    required.forEach(function (key) { need(own(value, key), 'missing field: ' + key); });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* JSON.parse alone silently accepts duplicate names, including escaped aliases." & vbLf
+        js = js & "   * This bounded JSON-only reader rejects them; no eval/Function/property dispatch. */" & vbLf
+        js = js & "  function strictJSON(text, limit) {" & vbLf
+        js = js & "    need(typeof text === 'string' && text.length > 0 && text.length <= limit, 'invalid JSON length');" & vbLf
+        js = js & "    var pos = 0;" & vbLf
+        js = js & "    function ws() { while (/[\t\n\r ]/.test(text.charAt(pos)) && pos < text.length) pos++; }" & vbLf
+        js = js & "    function string() {" & vbLf
+        js = js & "      var start = pos++;" & vbLf
+        js = js & "      while (pos < text.length) {" & vbLf
+        js = js & "        var ch = text.charAt(pos++);" & vbLf
+        js = js & "        if (ch === '""') return JSON.parse(text.slice(start, pos));" & vbLf
+        js = js & "        if (ch === '\\') pos++;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      throw new Error('unterminated JSON string');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    function value(depth) {" & vbLf
+        js = js & "      need(depth <= 12, 'JSON nesting limit'); ws();" & vbLf
+        js = js & "      var ch = text.charAt(pos), out, key, match;" & vbLf
+        js = js & "      if (ch === '""') return string();" & vbLf
+        js = js & "      if (ch === '{') {" & vbLf
+        js = js & "        pos++; out = Object.create(null); ws();" & vbLf
+        js = js & "        if (text.charAt(pos) === '}') { pos++; return out; }" & vbLf
+        js = js & "        while (true) {" & vbLf
+        js = js & "          ws(); need(text.charAt(pos) === '""', 'expected JSON field'); key = string();" & vbLf
+        js = js & "          need(!own(out, key), 'duplicate JSON field: ' + key); ws();" & vbLf
+        js = js & "          need(text.charAt(pos++) === ':', 'expected JSON colon'); out[key] = value(depth + 1); ws();" & vbLf
+        js = js & "          ch = text.charAt(pos++); if (ch === '}') return out; need(ch === ',', 'expected JSON comma');" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (ch === '[') {" & vbLf
+        js = js & "        pos++; out = []; ws(); if (text.charAt(pos) === ']') { pos++; return out; }" & vbLf
+        js = js & "        while (true) { out.push(value(depth + 1)); ws(); ch = text.charAt(pos++); if (ch === ']') return out; need(ch === ',', 'expected JSON comma'); }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      match = /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(pos));" & vbLf
+        js = js & "      need(match, 'invalid JSON value'); pos += match[0].length; return JSON.parse(match[0]);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var result = value(0); ws(); need(pos === text.length, 'trailing JSON content'); return result;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* Only __lastUpdateMarker is ignored. IDE options, geometry, ordering and every" & vbLf
+        js = js & "   * other persisted property are compared, without mutating the original object. */" & vbLf
+        js = js & "  function normalized(value, property) {" & vbLf
+        js = js & "    if (/^(?:Picture|DisabledPicture|DownPicture|MouseIcon|DragIcon|Icon|Palette)$/.test(property || '') && (value === '' || (Array.isArray(value) && value.length === 0))) return ''; " & vbLf
+        js = js & "    if (Array.isArray(value)) return value.map(function (item) { return normalized(item); });" & vbLf
+        js = js & "    if (object(value)) {" & vbLf
+        js = js & "      var out = Object.create(null);" & vbLf
+        js = js & "      Object.keys(value).sort().forEach(function (key) { if (key !== '__lastUpdateMarker') out[key] = normalized(value[key], key); });" & vbLf
+        js = js & "      return out;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return value;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function signature(value) { return JSON.stringify(normalized(value)); }" & vbLf
+        js = js & "  /* The IDE materializes omitted native defaults in its live model. They are" & vbLf
+        js = js & "   * captured separately, not erased or treated as an edit. Every explicit" & vbLf
+        js = js & "   * persisted field must still match; both independent snapshots are rechecked" & vbLf
+        js = js & "   * immediately before mutation. The commit may persist those observed defaults. */" & vbLf
+        js = js & "  function invisibleControlNames(designer) {" & vbLf
+        js = js & "    var names = Object.create(null);" & vbLf
+        js = js & "    var all = designer && Array.isArray(designer.allControls) ? designer.allControls : [];" & vbLf
+        js = js & "    for (var i = 0; i < all.length; i++) {" & vbLf
+        js = js & "      var ctl = all[i];" & vbLf
+        js = js & "      if (ctl && ctl._isInvisible && ctl.properties && typeof ctl.properties.Name === 'string') {" & vbLf
+        js = js & "        names[ctl.properties.Name.toLowerCase()] = true;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return names;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function isNativeSizedControl(control, invisibleNames) {" & vbLf
+        js = js & "    if (!object(control) || typeof control._className !== 'string' || control._className === 'Form') return false;" & vbLf
+        js = js & "    var cls = control._className;" & vbLf
+        js = js & "    if (cls === 'ComboBox') return true;" & vbLf
+        js = js & "    if (own(TYPE_META, cls) && TYPE_META[cls] && TYPE_META[cls].nativeSize === true) return true;" & vbLf
+        js = js & "    if (invisibleNames && typeof control.Name === 'string' && own(invisibleNames, control.Name.toLowerCase())) return true;" & vbLf
+        js = js & "    return false;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function shortVal(value) {" & vbLf
+        js = js & "    if (value === undefined) return 'undefined';" & vbLf
+        js = js & "    var s;" & vbLf
+        js = js & "    try { s = JSON.stringify(value); } catch (e) { s = String(value); }" & vbLf
+        js = js & "    if (typeof s !== 'string') s = String(s);" & vbLf
+        js = js & "    return s.length > 48 ? s.slice(0, 45) + '...' : s;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function retainsExplicit(stored, live, invisibleNames) {" & vbLf
+        js = js & "    if (Array.isArray(stored)) return Array.isArray(live) && stored.length === live.length && stored.every(function (value, i) { return retainsExplicit(value, live[i], invisibleNames); });" & vbLf
+        js = js & "    if (object(stored)) {" & vbLf
+        js = js & "      if (!object(live)) return false;" & vbLf
+        js = js & "      var nativeSized = isNativeSizedControl(stored, invisibleNames);" & vbLf
+        js = js & "      return Object.keys(stored).every(function (key) {" & vbLf
+        js = js & "        if (key === '__lastUpdateMarker') return true;" & vbLf
+        js = js & "        if (!own(live, key)) return false;" & vbLf
+        js = js & "        if (nativeSized && (key === 'Width' || key === 'Height') && typeof stored[key] === 'number' && typeof live[key] === 'number' && isFinite(live[key]) && live[key] > 0) return true;" & vbLf
+        js = js & "        return retainsExplicit(stored[key], live[key], invisibleNames);" & vbLf
+        js = js & "      });" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return stored === live;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function firstRetainsDiff(stored, live, invisibleNames, path) {" & vbLf
+        js = js & "    var cur = path || 'form';" & vbLf
+        js = js & "    if (Array.isArray(stored)) {" & vbLf
+        js = js & "      if (!Array.isArray(live)) return cur + ': stored=array live=' + shortVal(live);" & vbLf
+        js = js & "      if (stored.length !== live.length) return cur + '.length: stored=' + stored.length + ' live=' + live.length;" & vbLf
+        js = js & "      for (var i = 0; i < stored.length; i++) {" & vbLf
+        js = js & "        var label = stored[i] && object(stored[i]) && typeof stored[i].Name === 'string' ? '[' + i + ':' + stored[i].Name + ']' : '[' + i + ']';" & vbLf
+        js = js & "        var itemDiff = firstRetainsDiff(stored[i], live[i], invisibleNames, cur + label);" & vbLf
+        js = js & "        if (itemDiff) return itemDiff;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return '';" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (object(stored)) {" & vbLf
+        js = js & "      if (!object(live)) return cur + ': stored=object live=' + shortVal(live);" & vbLf
+        js = js & "      var nativeSized = isNativeSizedControl(stored, invisibleNames);" & vbLf
+        js = js & "      var keysList = Object.keys(stored);" & vbLf
+        js = js & "      for (var k = 0; k < keysList.length; k++) {" & vbLf
+        js = js & "        var key = keysList[k];" & vbLf
+        js = js & "        if (key === '__lastUpdateMarker') continue;" & vbLf
+        js = js & "        if (!own(live, key)) return cur + '.' + key + ': missing in live';" & vbLf
+        js = js & "        if (nativeSized && (key === 'Width' || key === 'Height') && typeof stored[key] === 'number' && typeof live[key] === 'number' && isFinite(live[key]) && live[key] > 0) continue;" & vbLf
+        js = js & "        var childDiff = firstRetainsDiff(stored[key], live[key], invisibleNames, cur + '.' + key);" & vbLf
+        js = js & "        if (childDiff) return childDiff;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return '';" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (stored !== live) return cur + ': stored=' + shortVal(stored) + ' live=' + shortVal(live);" & vbLf
+        js = js & "    return '';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* The .twin sources of every form designer that is currently OPEN." & vbLf
+        js = js & "     * Measured need: host.ActiveEditors does not expose the designer's Path in" & vbLf
+        js = js & "     * BETA1045, so the native editor list cannot be searched for it. The" & vbLf
+        js = js & "     * project tree can: a .tbform node with a live designer" & vbLf
+        js = js & "     * (openEditorNode.domContainer.globalVars) IS an open designer. */" & vbLf
+        js = js & "  function openDesignerSources() {" & vbLf
+        js = js & "    var out = [];" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      if (typeof fs === 'undefined' || !fs.tree || !fs.tree.rootFolder) return out;" & vbLf
+        js = js & "      var seen = new Set();" & vbLf
+        js = js & "      function walk(node, depth) {" & vbLf
+        js = js & "        if (!node || depth > 64 || seen.has(node)) return;" & vbLf
+        js = js & "        seen.add(node);" & vbLf
+        js = js & "        var full = String(node.getFullPath ? node.getFullPath() : '');" & vbLf
+        js = js & "        if (full && /\.tbform$/i.test(full) && node.openEditorNode) {" & vbLf
+        js = js & "          var editor = node.openEditorNode;" & vbLf
+        js = js & "          if (editor && editor.domContainer && editor.domContainer.globalVars) {" & vbLf
+        js = js & "            var twin = full.replace(/\.tbform$/i, '.twin');" & vbLf
+        js = js & "            var twinNode = fs.tree.resolvePath('twinbasic:' + twin);" & vbLf
+        js = js & "            if (twinNode && !twinNode.isFolder) out.push(twin);" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        if (node.entries) Object.values(node.entries).forEach(function (child) { walk(child, depth + 1); });" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      walk(fs.tree.rootFolder, 0);" & vbLf
+        js = js & "    } catch (error) { return out; }" & vbLf
+        js = js & "    return out;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* The controls THIS IDE offers, read from the running designer. The IDE" & vbLf
+        js = js & "   * pushes this list (formDesigner_updateControlsList) whenever the packages" & vbLf
+        js = js & "   * change, so it follows the user's installation. Only the names and the" & vbLf
+        js = js & "   * owning package are kept: the add-in needs them to tell the model what" & vbLf
+        js = js & "   * exists, not to create anything. */" & vbLf
+        js = js & "  var bestToolbox = [];" & vbLf
+        js = js & "  function liveToolbox() {" & vbLf
+        js = js & "    var out = [];" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      var node = fs.tree.resolvePath('twinbasic:/' + g_CurrentProjectName + '/Sources');" & vbLf
+        js = js & "      if (!node) return out;" & vbLf
+        js = js & "      /* The toolbox lives on the designer; find it through the open form" & vbLf
+        js = js & "       * editor when there is one, otherwise fall back to the designer's own" & vbLf
+        js = js & "       * default. */" & vbLf
+        js = js & "      var designer = null;" & vbLf
+        js = js & "      try {" & vbLf
+        js = js & "        var entries = fs.tree.rootFolder && fs.tree.rootFolder.entries;" & vbLf
+        js = js & "        var found = null;" & vbLf
+        js = js & "        (function walk(n, d) {" & vbLf
+        js = js & "          if (!n || d > 8 || found) return;" & vbLf
+        js = js & "          var p = String(n.getFullPath ? n.getFullPath() : '');" & vbLf
+        js = js & "          if (/\.tbform$/i.test(p) && n.openEditorNode && n.openEditorNode.domContainer) {" & vbLf
+        js = js & "            found = n.openEditorNode.domContainer.globalVars;" & vbLf
+        js = js & "            return;" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "          if (n.entries) Object.values(n.entries).forEach(function (c) { walk(c, d + 1); });" & vbLf
+        js = js & "        })(fs.tree.rootFolder, 0);" & vbLf
+        js = js & "        designer = found;" & vbLf
+        js = js & "      } catch (error) { designer = null; }" & vbLf
+        js = js & "      if (!designer || !Array.isArray(designer.customControlsArray)) return bestToolbox.length ? bestToolbox : out;" & vbLf
+        js = js & "      designer.customControlsArray.forEach(function (item) {" & vbLf
+        js = js & "        if (!item || typeof item.name !== 'string' || !item.name) return;" & vbLf
+        js = js & "        out.push({ name: item.name, package: String(item.package || ''), windows: !!item.isWindowsControl });" & vbLf
+        js = js & "      });" & vbLf
+        js = js & "    } catch (error) { return bestToolbox.length ? bestToolbox : out; }" & vbLf
+        js = js & "    /* The list grows as the IDE pushes the packages it has (a designer that" & vbLf
+        js = js & "     * just opened holds only the VB package). Keep the longest one seen: it is" & vbLf
+        js = js & "     * the most complete. */" & vbLf
+        js = js & "    if (out.length > bestToolbox.length) bestToolbox = out;" & vbLf
+        js = js & "    return bestToolbox;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function readiness() {" & vbLf
+        js = js & "    var ready = { schema: 1, epoch: epoch, project: '', error: '', safe: false, crash: 0, openDesigners: [] };" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      need(typeof projectFilePath === 'string' && /^(?:[A-Za-z]:[\\/]|\\\\).+\.twinproj$/i.test(projectFilePath), 'save the project as a disk .twinproj first');" & vbLf
+        js = js & "      ready.project = projectFilePath;" & vbLf
+        js = js & "      var betaMatch = typeof tbVersionInfo === 'string' &&" & vbLf
+        js = js & "        (/\bBETA\s*(\d+)\b/i.exec(tbVersionInfo) || /(?:^|[^0-9])(\d{4,})(?:[^0-9]|$)/.exec(tbVersionInfo));" & vbLf
+        js = js & "      need(betaMatch && Number(betaMatch[1]) >= 1045," & vbLf
+        js = js & "        'form bridge requires twinBASIC BETA 1045 or newer (got: ' + (tbVersionInfo || 'unknown') + ')');" & vbLf
+        js = js & "      need(typeof buildConfigSelector !== 'undefined' && typeof buildConfigSelector.value === 'string', 'missing Safe Mode state');" & vbLf
+        js = js & "      ready.safe = buildConfigSelector.value === 'nocompile'; need(!ready.safe, 'compiler is in Safe Mode');" & vbLf
+        js = js & "      need(typeof debugConsoleContent !== 'undefined' && Array.isArray(debugConsoleContent.dataNodes), 'missing compiler crash history');" & vbLf
+        js = js & "      ready.crash = debugConsoleContent.dataNodes.filter(function (line) { return String(line).indexOf('NATIVE EXCEPTION') >= 0; }).length;" & vbLf
+        js = js & "      need(typeof fs !== 'undefined' && fs.tree && fs.tree.rootFolder && typeof fs.tree.resolvePath === 'function', 'missing project filesystem');" & vbLf
+        js = js & "      need(typeof JSONstringifyOrdered === 'function' && typeof serializeForm === 'function', 'missing native form serialization');" & vbLf
+        js = js & "      ready.openDesigners = openDesignerSources();" & vbLf
+        js = js & "      ready.toolbox = liveToolbox();" & vbLf
+        js = js & "    } catch (error) { ready.error = String(error.message || error); }" & vbLf
+        js = js & "    return ready;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function terminal(job, error, more) {" & vbLf
+        js = js & "    var q = job ? job.q : {};" & vbLf
+        js = js & "    var out = { schema: 1, id: typeof q.id === 'string' ? q.id : '', epoch: epoch," & vbLf
+        js = js & "      project: job ? job.project : '', done: true, error: error || '', text: error ? 'error: ' + error : ''," & vbLf
+        js = js & "      readOk: false, wrote: !!(job && job.applied), recoverable: false, needsRead: !!error, snapshot: ''," & vbLf
+        js = js & "      sourcePath: job && job.sourcePath || '', sourceText: '', formPath: job && job.formPath || '', formText: '' };" & vbLf
+        js = js & "    if (job && job.capture) { out.sourceText = job.capture.sourceText; }" & vbLf
+        js = js & "    if (more) Object.assign(out, more);" & vbLf
+        js = js & "    if (error && out.wrote) { out.error += '; possible partial change: applied but not verified; no automatic undo'; out.text = 'error: ' + out.error; }" & vbLf
+        js = js & "    if (job && job.q && job.q.id && processed.has(job.q.id)) {" & vbLf
+        js = js & "      var entry = processed.get(job.q.id), serialized = JSON.stringify(out);" & vbLf
+        js = js & "      if (cacheChars + serialized.length > MAX_CACHE_CHARS) {" & vbLf
+        js = js & "        entry.result = Object.assign({}, out, { error: 'cached result payload limit reached; read_form again', text: 'error: cached result payload limit reached; read_form again', sourceText: '', formText: '', snapshot: '', readOk: false, needsRead: true });" & vbLf
+        js = js & "        cacheChars = MAX_CACHE_CHARS; grant = null;" & vbLf
+        js = js & "      } else { entry.result = out; cacheChars += serialized.length; }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (active === job) active = null;" & vbLf
+        js = js & "    return out;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function current(job) {" & vbLf
+        js = js & "    need(!dead, 'form bridge disposed');" & vbLf
+        js = js & "    var request = root.querySelector('#tbaiFormRequest');" & vbLf
+        js = js & "    need(request && request.value === job.raw, 'request cancelled or superseded');" & vbLf
+        js = js & "    var action = root.querySelector('#tbaiAction');" & vbLf
+        js = js & "    need(action && typeof job.q.actionBaseline === 'string' && action.value === job.q.actionBaseline, 'queued user action cancelled this form operation');" & vbLf
+        js = js & "    var ready = readiness(); need(!ready.error, ready.error);" & vbLf
+        js = js & "    need(diskKey(ready.project) === diskKey(job.project), 'current project changed');" & vbLf
+        js = js & "    need(fs.tree.rootFolder === job.root, 'project root identity changed');" & vbLf
+        js = js & "    need(ready.crash === job.crash, 'compiler crash history changed');" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function checkedPath(value) {" & vbLf
+        js = js & "    need(typeof value === 'string' && value.length > 0 && value.length <= 2048, 'invalid source path');" & vbLf
+        js = js & "    need(!/[\\:%?#\x00-\x1f]/.test(value), 'source path must be an unescaped virtual path');" & vbLf
+        js = js & "    need(value.split('/').every(function (part) { return part !== '.' && part !== '..'; }), 'source path traversal rejected');" & vbLf
+        js = js & "    return value;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function resolve(job) {" & vbLf
+        js = js & "    var requested = job.args.path;" & vbLf
+        js = js & "    var rootPath = typeof job.root.getFullPath === 'function' ? String(job.root.getFullPath()).replace(/^twinbasic:/i, '').replace(/\/$/, '') : '';" & vbLf
+        js = js & "    if (!/^\/[^/]+$/.test(rootPath) && typeof g_CurrentProjectName === 'string' && /^[^/\\:]+$/.test(g_CurrentProjectName)) rootPath = '/' + g_CurrentProjectName;" & vbLf
+        js = js & "    need(/^\/[^/]+$/.test(rootPath), 'missing current project virtual root');" & vbLf
+        js = js & "    var prefix = rootPath + '/Sources/';" & vbLf
+        js = js & "    var sourcePath = job.q.sourcePath;" & vbLf
+        js = js & "    if (requested === undefined) sourcePath = checkedPath(sourcePath);" & vbLf
+        js = js & "    if (requested !== undefined) {" & vbLf
+        js = js & "      requested = checkedPath(requested);" & vbLf
+        js = js & "      if (/^Sources\//i.test(requested)) requested = prefix + requested.slice(8);" & vbLf
+        js = js & "      sourcePath = requested;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    need(sourcePath.toLowerCase().startsWith(prefix.toLowerCase()), 'source is outside current project Sources');" & vbLf
+        js = js & "    need(/^\/[^/]+\/Sources\/(?:[^/]+\/)*[^/]+\.twin$/i.test(sourcePath), 'read_form requires a .twin source');" & vbLf
+        js = js & "    var source = fs.tree.resolvePath('twinbasic:' + sourcePath);" & vbLf
+        js = js & "    var formPath = sourcePath.replace(/\.twin$/i, '.tbform');" & vbLf
+        js = js & "    var form = fs.tree.resolvePath('twinbasic:' + formPath);" & vbLf
+        js = js & "    need(source && !source.isFolder && pathKey(source.getFullPath()) === pathKey(sourcePath), 'source node not found');" & vbLf
+        js = js & "    need(form && !form.isFolder && pathKey(form.getFullPath()) === pathKey(formPath), 'same-name .tbform not found');" & vbLf
+        js = js & "    /* The resolved default is supplied by mContext.ProjectSourcePath, but both" & vbLf
+        js = js & "     * targets must also be members of the captured tree, not a forged resolver. */" & vbLf
+        js = js & "    var foundSource = false, foundForm = false, seen = new Set();" & vbLf
+        js = js & "    function walk(node, depth) {" & vbLf
+        js = js & "      need(depth <= 64 && !seen.has(node), 'invalid project tree'); seen.add(node);" & vbLf
+        js = js & "      if (node === source) foundSource = true; if (node === form) foundForm = true;" & vbLf
+        js = js & "      if (node.entries) Object.values(node.entries).forEach(function (child) { walk(child, depth + 1); });" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    walk(job.root, 0); need(foundSource && foundForm, 'target nodes are outside the captured project tree');" & vbLf
+        js = js & "    job.sourcePath = sourcePath; job.formPath = formPath; job.source = source; job.form = form;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function openNative(node) {" & vbLf
+        js = js & "    if (typeof openEditors !== 'undefined' && typeof openEditors.openFile === 'function') openEditors.openFile(node, false);" & vbLf
+        js = js & "    else { need(typeof node.onDblClick === 'function', 'missing native file opener'); node.onDblClick(); }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function available(job) {" & vbLf
+        js = js & "    need(fs.tree.resolvePath('twinbasic:' + job.sourcePath) === job.source && fs.tree.resolvePath('twinbasic:' + job.formPath) === job.form, 'target node rebuilt; read_form again');" & vbLf
+        js = js & "    var sourceEditor = job.source.openEditorNode, formEditor = job.form.openEditorNode;" & vbLf
+        js = js & "    if (!sourceEditor || !formEditor || !sourceEditor.monacoModelInstance || !formEditor.domContainer || !formEditor.domContainer.globalVars) return null;" & vbLf
+        js = js & "    var model = sourceEditor.monacoModelInstance, designer = formEditor.domContainer.globalVars;" & vbLf
+        js = js & "    if (!designer.state || !designer.state.item || !designer.state.item.form || !designer.designer || !designer.designer.properties) return null;" & vbLf
+        js = js & "    need(typeof model.getValue === 'function' && typeof model.getVersionId === 'function', 'missing Monaco buffer/version');" & vbLf
+        js = js & "    need(typeof openEditors !== 'undefined' && typeof openEditors.isReadOnlyEditor === 'function', 'missing native read-only guard');" & vbLf
+        js = js & "    need(!openEditors.isReadOnlyEditor(sourceEditor) && !openEditors.isReadOnlyEditor(formEditor), 'source or designer is read-only');" & vbLf
+        js = js & "    need(!job.source.readOnly && !job.form.readOnly && !job.source.isReadOnly && !job.form.isReadOnly && !designer.isReadOnly, 'target is read-only');" & vbLf
+        js = js & "    need(uint(job.source.ideVersionId) && uint(job.form.ideVersionId), 'missing document version');" & vbLf
+        js = js & "    need(Array.isArray(designer.allControls), 'missing live control table');" & vbLf
+        js = js & "    return { sourceEditor: sourceEditor, formEditor: formEditor, model: model, designer: designer };" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function rows(form) {" & vbLf
+        js = js & "    need(Array.isArray(form) && form.length === 1 && object(form[0]), 'invalid form root');" & vbLf
+        js = js & "    var out = [];" & vbLf
+        js = js & "    function visit(control, parent, depth) {" & vbLf
+        js = js & "      need(object(control) && depth <= 64, 'invalid form control');" & vbLf
+        js = js & "      need(typeof control.Name === 'string' && typeof control._className === 'string', 'missing form/control identity');" & vbLf
+        js = js & "      out.push({ control: control, parent: parent }); need(out.length <= 513, 'form exceeds 512 controls');" & vbLf
+        js = js & "      if (own(control, '_children')) { need(Array.isArray(control._children), 'invalid control children'); control._children.forEach(function (child) { visit(child, control, depth + 1); }); }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    visit(form[0], null, 0); return out;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function checkForm(sourceText, stateForm, liveForm, invisibleNames) {" & vbLf
+        js = js & "    var stateRows = rows(stateForm); rows(liveForm);" & vbLf
+        js = js & "    var form = stateForm[0], attributes = sourceText.match(/\[\s*FormDesignerId\s*\(\s*""([^""]+)""\s*\)\s*\]/ig);" & vbLf
+        js = js & "    need(attributes && attributes.length === 1, 'source must contain exactly one GUID FormDesignerId attribute');" & vbLf
+        js = js & "    function guid(value) {" & vbLf
+        js = js & "      if (typeof value !== 'string') return '';" & vbLf
+        js = js & "      var bare = value.replace(/^\{([0-9a-f-]+)\}$/i, '$1');" & vbLf
+        js = js & "      return GUID.test('{' + bare + '}') ? bare.toLowerCase() : '';" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var sourceId = guid(/""([^""]+)""/.exec(attributes[0])[1]), formId = guid(form.FormDesignerId);" & vbLf
+        js = js & "    need(sourceId && formId && sourceId === formId, 'FormDesignerId mismatch or invalid GUID');" & vbLf
+        js = js & "    need(String(form._clsid).toUpperCase() === FORM_CLSID && form._className === 'Form', 'only native Windows Form is supported');" & vbLf
+        js = js & "    need(retainsExplicit(normalized(stateForm), normalized(liveForm), invisibleNames), 'explicit persisted form properties differ from the live designer; read_form again');" & vbLf
+        js = js & "    return stateRows;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function capture(job, editors) {" & vbLf
+        js = js & "    var e = editors.designer, sourceText = editors.model.getValue();" & vbLf
+        js = js & "    need(typeof sourceText === 'string' && sourceText.length > 0, 'source buffer is empty or unavailable');" & vbLf
+        js = js & "    need(sourceText.length <= MAX_SOURCE, 'source exceeds 128K characters');" & vbLf
+        js = js & "    var stateForm = e.state.item.form, liveForm = serializeForm(e);" & vbLf
+        js = js & "    need(JSON.stringify(stateForm).length <= MAX_FORM && JSON.stringify(liveForm).length <= MAX_FORM, 'form exceeds 1MB character limit');" & vbLf
+        js = js & "    var invNames = invisibleControlNames(e);" & vbLf
+        js = js & "    checkForm(sourceText, stateForm, liveForm, invNames);" & vbLf
+        js = js & "    return { root: job.root, source: job.source, form: job.form, sourceEditor: editors.sourceEditor, formEditor: editors.formEditor, model: editors.model," & vbLf
+        js = js & "      designer: e, designerRoot: e.designer, sourceVersion: job.source.ideVersionId, formVersion: job.form.ideVersionId," & vbLf
+        js = js & "      modelVersion: editors.model.getVersionId(), sourceText: sourceText, stateSignature: signature(stateForm), liveSignature: signature(liveForm)," & vbLf
+        js = js & "      formText: JSONstringifyOrdered(stateForm, '\t'), liveFormText: JSONstringifyOrdered(liveForm, '\t') };" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function checkCapture(job, saved) {" & vbLf
+        js = js & "    need(saved.root === fs.tree.rootFolder && job.root === saved.root, 'project root identity changed; read_form again');" & vbLf
+        js = js & "    var editors = available(job); need(editors, 'editor closed or reloading; read_form again');" & vbLf
+        js = js & "    need(editors.sourceEditor === saved.sourceEditor && editors.formEditor === saved.formEditor && editors.model === saved.model && editors.designer === saved.designer && editors.designer.designer === saved.designerRoot, 'editor/designer identity changed; read_form again');" & vbLf
+        js = js & "    need(job.source.ideVersionId === saved.sourceVersion && job.form.ideVersionId === saved.formVersion && editors.model.getVersionId() === saved.modelVersion, 'document version changed; read_form again');" & vbLf
+        js = js & "    need(editors.model.getValue() === saved.sourceText, 'source buffer changed; read_form again');" & vbLf
+        js = js & "    need(signature(editors.designer.state.item.form) === saved.stateSignature && signature(serializeForm(editors.designer)) === saved.liveSignature, 'form changed; read_form again');" & vbLf
+        js = js & "    return editors;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  var RESERVED_NAMES = /^(?:form|me|mybase|new|end|sub|function|property|dim|public|private|friend|event|class|module|option|as|if|then|else|for|next|while|wend|select|case|do|loop|true|false|nothing|name|text|left|top|width|height)$/i;" & vbLf
+        js = js & "  /* This is a declaration scanner, NOT a twinBASIC parser. Mask BASIC" & vbLf
+        js = js & "   * comments/strings before splitting statements; references are not members." & vbLf
+        js = js & "   * Unsupported declaration forms fail closed for names in that declaration" & vbLf
+        js = js & "   * only, never for arbitrary reference tokens elsewhere in the source. */" & vbLf
+        js = js & "  function sourceDeclarationCollision(source, wanted) {" & vbLf
+        js = js & "    var clean = '', quoted = false, comment = false;" & vbLf
+        js = js & "    source = String(source).replace(/\r\n?/g, '\n');" & vbLf
+        js = js & "    for (var at = 0; at < source.length; at++) {" & vbLf
+        js = js & "      var ch = source[at];" & vbLf
+        js = js & "      if (ch === '\n') { clean += '\n'; comment = false; continue; }" & vbLf
+        js = js & "      if (comment) { clean += ' '; continue; }" & vbLf
+        js = js & "      if (ch === '""') {" & vbLf
+        js = js & "        if (quoted && source[at + 1] === '""') { clean += '  '; at++; continue; }" & vbLf
+        js = js & "        quoted = !quoted; clean += ' '; continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (quoted) { clean += ' '; continue; }" & vbLf
+        js = js & "      if (ch === ""'"") { comment = true; clean += ' '; continue; }" & vbLf
+        js = js & "      /* REM is a comment only at a statement boundary, not in obj.Rem. */" & vbLf
+        js = js & "      if ((at === 0 || /[\n:]/.test(source[at - 1]) || /[ \t]/.test(ch)) &&" & vbLf
+        js = js & "          /^(?:[ \t]*)rem(?:[ \t]|$)/i.test(source.slice(at))) {" & vbLf
+        js = js & "        var prefix = clean.slice(Math.max(clean.lastIndexOf('\n'), clean.lastIndexOf(':')) + 1);" & vbLf
+        js = js & "        if (!prefix.trim()) { comment = true; clean += ' '; continue; }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      clean += ch;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (quoted) return 'source declaration scan is uncertain (unterminated string)';" & vbLf
+        js = js & "    clean = clean.replace(/[ \t]+_[ \t]*\n/g, ' ');" & vbLf
+        js = js & "    var statements = clean.split(/[\n:]/), target = wanted.toLowerCase();" & vbLf
+        js = js & "    var identifier = '(?:\\[([A-Za-z_][A-Za-z0-9_]*)\\]|([A-Za-z_][A-Za-z0-9_]*))';" & vbLf
+        js = js & "    function same(name) { return String(name || '').toLowerCase() === target; }" & vbLf
+        js = js & "    function named(text) { var m = new RegExp('^\\s*' + identifier).exec(text); return m && (m[1] || m[2]); }" & vbLf
+        js = js & "    for (var i = 0; i < statements.length; i++) {" & vbLf
+        js = js & "      var statement = statements[i].trim();" & vbLf
+        js = js & "      /* Attribute lines contain metadata, not declarations. */" & vbLf
+        js = js & "      statement = statement.replace(/^(?:\[[A-Za-z_][A-Za-z0-9_]*\s*\([^\]]*\)\]\s*)+/, '');" & vbLf
+        js = js & "      if (!statement || /^(?:End|Exit)\b/i.test(statement)) continue;" & vbLf
+        js = js & "      var hadModifier = /^(?:Public|Private|Friend|Protected|Global|Dim|Static|Const|Shared|ReadOnly|WriteOnly|WithEvents)\b/i.test(statement);" & vbLf
+        js = js & "      var declaration = statement.replace(/^(?:(?:Public|Private|Friend|Protected|Global|Shared|Static|Default|ReadOnly|WriteOnly|Overloads|Overrides|Overridable|MustOverride|NotOverridable|Partial|Async|Iterator|WithEvents)\s+)+/i, '');" & vbLf
+        js = js & "      var member = /^(?:(?:Declare\s+)?(?:PtrSafe\s+)?)(Sub|Function|Property|Event|Class|Module|Interface|Enum|Type|Delegate)\b\s*(.*)$/i.exec(declaration);" & vbLf
+        js = js & "      if (member) {" & vbLf
+        js = js & "        var tail = member[2];" & vbLf
+        js = js & "        if (/^Property$/i.test(member[1])) tail = tail.replace(/^(?:Get|Let|Set)\s+/i, '');" & vbLf
+        js = js & "        if (/^Delegate$/i.test(member[1])) tail = tail.replace(/^(?:Sub|Function)\s+/i, '');" & vbLf
+        js = js & "        if (same(named(tail))) return 'name collides with source identifier/member declaration';" & vbLf
+        js = js & "        continue;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      var field = /^(?:Dim|Const)\b\s*(.*)$/i.exec(declaration);" & vbLf
+        js = js & "      var bareField = new RegExp('^' + identifier + '\\s*(?:\\([^)]*\\))?\\s+As\\b', 'i').test(declaration);" & vbLf
+        js = js & "      if (field || hadModifier || bareField) {" & vbLf
+        js = js & "        var fields = field ? field[1] : declaration;" & vbLf
+        js = js & "        /* Split top-level declarators, not array bounds or initializer calls. */" & vbLf
+        js = js & "        var depth = 0, start = 0, parts = [];" & vbLf
+        js = js & "        for (var p = 0; p <= fields.length; p++) {" & vbLf
+        js = js & "          var c = fields[p];" & vbLf
+        js = js & "          if (c === '(' || c === '[') depth++;" & vbLf
+        js = js & "          if (c === ')' || c === ']') depth--;" & vbLf
+        js = js & "          if (p === fields.length || (c === ',' && depth === 0)) { parts.push(fields.slice(start, p)); start = p + 1; }" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        for (var n = 0; n < parts.length; n++) {" & vbLf
+        js = js & "          if (same(named(parts[n]))) return 'name collides with source identifier/member declaration';" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        /* We cannot safely interpret uncommon declaration syntax. Reject a" & vbLf
+        js = js & "         * matching token inside that declaration as an explicit fallback. */" & vbLf
+        js = js & "        if (depth !== 0 || parts.some(function (part) { return !named(part); })) {" & vbLf
+        js = js & "          var tokens = fields.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];" & vbLf
+        js = js & "          if (tokens.some(same)) return 'source declaration scan is uncertain for this name';" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return '';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function resolveControlType(type, designer, isChild) {" & vbLf
+        js = js & "    need(typeof type === 'string' && type.length > 0 && type.length <= 64, 'unsupported control type');" & vbLf
+        js = js & "    need(!own(EXCLUDED_TYPES, type), 'unsupported control type');" & vbLf
+        js = js & "    if (isChild) need(type !== 'Frame', 'unsupported control type');" & vbLf
+        js = js & "    var toolbox = designer && Array.isArray(designer.customControlsArray) ? designer.customControlsArray : null;" & vbLf
+        js = js & "    if (toolbox && toolbox.length > 0) {" & vbLf
+        js = js & "      for (var i = 0; i < toolbox.length; i++) {" & vbLf
+        js = js & "        var item = toolbox[i];" & vbLf
+        js = js & "        if (!item || item.name !== type || item.isWindowsControl === false) continue;" & vbLf
+        js = js & "        if (typeof item.clsid !== 'string' || !GUID.test(item.clsid)) continue;" & vbLf
+        js = js & "        var uc = item.clsid.toUpperCase();" & vbLf
+        js = js & "        if (own(EXCLUDED_CLSIDS, uc)) continue;" & vbLf
+        js = js & "        return { type: item.name, clsid: uc, meta: TYPE_META[item.name] || { text: 'none', nativeSize: true } };" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (own(OPTIONAL_PKG_TYPES, type)) {" & vbLf
+        js = js & "        need(false, 'control type ' + type + ' is not enabled in this project toolbox; enable its compiler package in Project Settings -> References (e.g. twinBASIC - Common Controls Compatibility Package) first');" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    need(own(TYPES, type), 'unsupported control type');" & vbLf
+        js = js & "    return { type: type, clsid: TYPES[type], meta: TYPE_META[type] || { text: 'none' } };" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function checkScalarControl(args, saved, isChild, seenNames, allowChildren) {" & vbLf
+        js = js & "    keys(args, ['type', 'name', 'text', 'left', 'top', 'width', 'height', 'x1', 'y1', 'x2', 'y2', 'align', 'margin', 'row', 'rows'].concat(allowChildren ? ['children'] : []), ['type', 'name']);" & vbLf
+        js = js & "    var resolved = resolveControlType(args.type, saved && saved.designer, isChild);" & vbLf
+        js = js & "    need(typeof args.name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(args.name), 'invalid control name');" & vbLf
+        js = js & "    /* Layout by meaning: align / row are checked here, and they make the" & vbLf
+        js = js & "     * pixel position optional (the add-in computes it). */" & vbLf
+        js = js & "    var usesMeaning = own(args, 'align') || own(args, 'row');" & vbLf
+        js = js & "    if (own(args, 'align')) {" & vbLf
+        js = js & "      need(LAYOUT_ALIGN.indexOf(String(args.align).trim().toLowerCase()) >= 0, 'align must be left, center or right');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (own(args, 'margin')) {" & vbLf
+        js = js & "      need(Number.isInteger(args.margin) && args.margin >= 0 && args.margin <= 8192, 'margin must be integer px in 0..8192');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (own(args, 'row')) {" & vbLf
+        js = js & "      need(Number.isInteger(args.row) && args.row >= 0 && args.row <= 64, 'row must be an integer in 0..64');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (own(args, 'rows')) {" & vbLf
+        js = js & "      need(Number.isInteger(args.rows) && args.rows >= 1 && args.rows <= 64, 'rows must be an integer in 1..64');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var meta = resolved.meta;" & vbLf
+        js = js & "    if (own(args, 'text')) {" & vbLf
+        js = js & "      need(meta.text !== 'none', 'text is not supported on ' + args.type + '; omit it');" & vbLf
+        js = js & "      need(typeof args.text === 'string' && args.text.length <= 2048, 'text must be a string of at most 2048 characters');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    /* Rect controls use Left/Top/Width/Height; Line uses X1/Y1/X2/Y2. Both are" & vbLf
+        js = js & "     * bounded integer px; negative coords are rejected to keep the model simple." & vbLf
+        js = js & "     * Left and Top may be left out when the model used align / row: the" & vbLf
+        js = js & "     * add-in computes the position from the meaning and the real form size. */" & vbLf
+        js = js & "    var geomKeys = meta.geom === 'line' ? ['x1', 'y1', 'x2', 'y2'] : ['left', 'top', 'width', 'height'];" & vbLf
+        js = js & "    geomKeys.forEach(function (key) {" & vbLf
+        js = js & "      var optional = usesMeaning && (key === 'left' || key === 'top');" & vbLf
+        js = js & "      if (optional) { need(!own(args, key) || (Number.isInteger(args[key]) && args[key] >= 0 && args[key] <= 8192), key + ' must be integer px in 0..8192'); return; }" & vbLf
+        js = js & "      need(own(args, key), 'missing field: ' + key);" & vbLf
+        js = js & "      var min = key === 'left' || key === 'top' || key === 'x1' || key === 'y1' || key === 'x2' || key === 'y2' ? 0 : 1;" & vbLf
+        js = js & "      var max = key === 'width' || key === 'height' ? 4096 : 8192;" & vbLf
+        js = js & "      need(Number.isInteger(args[key]) && args[key] >= min && args[key] <= max, key + ' must be integer px in ' + min + '..' + max);" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    var declarationCollision = sourceDeclarationCollision(saved.sourceText, args.name);" & vbLf
+        js = js & "    need(!declarationCollision, declarationCollision);" & vbLf
+        js = js & "    need(!RESERVED_NAMES.test(args.name), 'reserved control name');" & vbLf
+        js = js & "    var lower = args.name.toLowerCase();" & vbLf
+        js = js & "    need(!seenNames[lower], 'duplicate control name in tree');" & vbLf
+        js = js & "    seenNames[lower] = true;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function validateControl(args, saved) {" & vbLf
+        js = js & "    var controls = rows(saved.designer.state.item.form);" & vbLf
+        js = js & "    var seen = Object.create(null);" & vbLf
+        js = js & "    controls.forEach(function (row) { seen[row.control.Name.toLowerCase()] = true; });" & vbLf
+        js = js & "    /* Batch mode: {""controls"": [spec, ...]} replaces the single top-level" & vbLf
+        js = js & "     * spec entirely -- never both at once, so a model cannot half-fill one" & vbLf
+        js = js & "     * shape and half the other. Each item has the exact same shape as one" & vbLf
+        js = js & "     * standalone call (and may itself be a Frame with its own children). */" & vbLf
+        js = js & "    var specs;" & vbLf
+        js = js & "    if (own(args, 'controls')) {" & vbLf
+        js = js & "      keys(args, ['controls'], ['controls']);" & vbLf
+        js = js & "      need(Array.isArray(args.controls) && args.controls.length > 0 && args.controls.length <= MAX_BATCH," & vbLf
+        js = js & "        'controls must be an array of 1 to ' + MAX_BATCH);" & vbLf
+        js = js & "      specs = args.controls;" & vbLf
+        js = js & "    } else {" & vbLf
+        js = js & "      specs = [args];" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    need(controls.length - 1 + specs.length <= 512, 'form control limit of 512 reached');" & vbLf
+        js = js & "    specs.forEach(function (spec) {" & vbLf
+        js = js & "      /* Allow the children key through the scalar check for every type so the" & vbLf
+        js = js & "       * dedicated Frame-only assertion below gives the precise error. */" & vbLf
+        js = js & "      checkScalarControl(spec, saved, false, seen, true);" & vbLf
+        js = js & "      var specMeta = resolveControlType(spec.type, saved && saved.designer, false).meta;" & vbLf
+        js = js & "      if (specMeta && specMeta.geom === 'line') {" & vbLf
+        js = js & "        need(spec.x1 < spec.x2 && spec.y1 <= spec.y2, 'Line requires x1 < x2 and y1 <= y2');" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (own(spec, 'children')) {" & vbLf
+        js = js & "        need(spec.type === 'Frame', 'children are only supported on Frame');" & vbLf
+        js = js & "        need(Array.isArray(spec.children) && spec.children.length <= MAX_CHILDREN, 'children must be an array of at most ' + MAX_CHILDREN);" & vbLf
+        js = js & "        need(spec.children.length > 0, 'children must not be empty when present');" & vbLf
+        js = js & "        spec.children.forEach(function (child) {" & vbLf
+        js = js & "          /* Depth-1 only: child cannot carry children (keys() rejects the field). */" & vbLf
+        js = js & "          checkScalarControl(child, saved, true, seen);" & vbLf
+        js = js & "        });" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    return specs;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* Layout by MEANING: the model says where a control belongs and the" & vbLf
+        js = js & "   * add-in computes the pixels, against the real form size." & vbLf
+        js = js & "   *" & vbLf
+        js = js & "   * Measured on the real IDE (BETA1045): the host DERIVES the anchors from" & vbLf
+        js = js & "   * the control's position (a control in the top-left corner comes out with" & vbLf
+        js = js & "   * Anchors.Left/Top true), so writing the anchors object is overwritten;" & vbLf
+        js = js & "   * and Dock cannot be set through changeProperty at all. The position is" & vbLf
+        js = js & "   * therefore the only thing that really decides the layout, and it is the" & vbLf
+        js = js & "   * thing a model is worst at." & vbLf
+        js = js & "   *" & vbLf
+        js = js & "   *   align:  left | center | right   (relative to the form width)" & vbLf
+        js = js & "   *   margin: pixels from that edge (default 8)" & vbLf
+        js = js & "   *   row:    a row band inside the form; the control is centred in it" & vbLf
+        js = js & "   *   rows:   how many bands the form is divided into (default 8)" & vbLf
+        js = js & "   */" & vbLf
+        js = js & "  var LAYOUT_ALIGN = Object.freeze(['left', 'center', 'right']);" & vbLf
+        js = js & "  function layoutPosition(args, formRoot, controlWidth, controlHeight) {" & vbLf
+        js = js & "    var formWidth = Number(formRoot && formRoot.Width) || 0;" & vbLf
+        js = js & "    var formHeight = Number(formRoot && formRoot.Height) || 0;" & vbLf
+        js = js & "    var left = null, top = null;" & vbLf
+        js = js & "    if (own(args, 'align')) {" & vbLf
+        js = js & "      var align = String(args.align).trim().toLowerCase();" & vbLf
+        js = js & "      need(LAYOUT_ALIGN.indexOf(align) >= 0, 'align must be left, center or right');" & vbLf
+        js = js & "      var margin = own(args, 'margin') ? args.margin : 8;" & vbLf
+        js = js & "      need(Number.isInteger(margin) && margin >= 0 && margin <= 8192, 'margin must be integer px in 0..8192');" & vbLf
+        js = js & "      if (align === 'left') left = margin;" & vbLf
+        js = js & "      else if (align === 'right') left = Math.max(0, formWidth - controlWidth - margin);" & vbLf
+        js = js & "      else left = Math.max(0, Math.round((formWidth - controlWidth) / 2));" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (own(args, 'row')) {" & vbLf
+        js = js & "      need(Number.isInteger(args.row) && args.row >= 0 && args.row <= 64, 'row must be an integer in 0..64');" & vbLf
+        js = js & "      var bands = own(args, 'rows') ? args.rows : 8;" & vbLf
+        js = js & "      need(Number.isInteger(bands) && bands >= 1 && bands <= 64, 'rows must be an integer in 1..64');" & vbLf
+        js = js & "      var bandHeight = formHeight > 0 ? Math.max(24, Math.floor(formHeight / bands)) : 24;" & vbLf
+        js = js & "      top = args.row * bandHeight + Math.max(0, Math.floor((bandHeight - controlHeight) / 2));" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return { left: left, top: top };" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function makeProps(args, designer, designerProperties, tabIndex, formRoot, isChild) {" & vbLf
+        js = js & "    var resolved = resolveControlType(args.type, designer, isChild);" & vbLf
+        js = js & "    var meta = resolved.meta;" & vbLf
+        js = js & "    var props = { Name: args.name, Index: -1, _className: resolved.type, _clsid: resolved.clsid," & vbLf
+        js = js & "      Visible: true, Enabled: true, TabStop: true, TabIndex: tabIndex };" & vbLf
+        js = js & "    if (meta.geom === 'line') { props.X1 = args.x1; props.Y1 = args.y1; props.X2 = args.x2; props.Y2 = args.y2; }" & vbLf
+        js = js & "    else {" & vbLf
+        js = js & "      /* The pixel members win. Without them the position comes from the" & vbLf
+        js = js & "       * MEANING (align / row), which the add-in computes against the real" & vbLf
+        js = js & "       * form size -- the model is bad at pixels, the add-in is not." & vbLf
+        js = js & "       * The computed position is written back into the arguments, so the" & vbLf
+        js = js & "       * verification compares against the same numbers that were applied. */" & vbLf
+        js = js & "      var wanted = layoutPosition(args, formRoot, args.width, args.height);" & vbLf
+        js = js & "      var finalLeft = own(args, 'left') ? args.left : (wanted.left === null ? 0 : wanted.left);" & vbLf
+        js = js & "      var finalTop = own(args, 'top') ? args.top : (wanted.top === null ? 0 : wanted.top);" & vbLf
+        js = js & "      args.left = finalLeft; args.top = finalTop;" & vbLf
+        js = js & "      props.Left = finalLeft; props.Top = finalTop;" & vbLf
+        js = js & "      props.Width = args.width; props.Height = args.height;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (meta.text === 'caption') props.Caption = own(args, 'text') ? args.text : args.name;" & vbLf
+        js = js & "    else if (meta.text === 'text') props.Text = own(args, 'text') ? args.text : '';" & vbLf
+        js = js & "    if (args.type === 'ListBox' || args.type === 'ComboBox') props.IntegralHeight = false;" & vbLf
+        js = js & "    ['FontName', 'FontSize', 'FontBold', 'FontUnderline', 'FontItalic', 'FontStrikethru'].forEach(function (key) { if (own(designerProperties, key)) props[key] = designerProperties[key]; });" & vbLf
+        js = js & "    return props;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function summarize(job, saved) {" & vbLf
+        js = js & "    var list = rows(saved.designer.state.item.form).map(function (row, index) {" & vbLf
+        js = js & "      var c = row.control, geom = (TYPE_META[c._className] && TYPE_META[c._className].geom === 'line')" & vbLf
+        js = js & "        ? ' x1=' + c.X1 + ' y1=' + c.Y1 + ' x2=' + c.X2 + ' y2=' + c.Y2" & vbLf
+        js = js & "        : ' left=' + c.Left + ' top=' + c.Top + ' width=' + c.Width + ' height=' + c.Height;" & vbLf
+        js = js & "      return (index === 0 ? 'Form' : 'Control') + ': ' + c.Name + ' [' + c._className + ']' + geom + ' px' +" & vbLf
+        js = js & "        (own(c, 'Caption') ? ' caption=' + JSON.stringify(c.Caption) : own(c, 'Text') ? ' text=' + JSON.stringify(c.Text) : '');" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    var available = [];" & vbLf
+        js = js & "    if (saved.designer && Array.isArray(saved.designer.customControlsArray)) {" & vbLf
+        js = js & "      saved.designer.customControlsArray.forEach(function (item) {" & vbLf
+        js = js & "        if (!item || typeof item.name !== 'string' || !item.name) return;" & vbLf
+        js = js & "        if (item.isWindowsControl === false) return;" & vbLf
+        js = js & "        if (own(EXCLUDED_TYPES, item.name)) return;" & vbLf
+        js = js & "        var uc = typeof item.clsid === 'string' ? item.clsid.toUpperCase() : '';" & vbLf
+        js = js & "        if (uc && own(EXCLUDED_CLSIDS, uc)) return;" & vbLf
+        js = js & "        if (available.indexOf(item.name) < 0) available.push(item.name);" & vbLf
+        js = js & "      });" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return 'Source: ' + job.sourcePath + '\n' + saved.sourceText + '\n\nControls (geometry is px; runtime conversion to twips is native):\n' + list.join('\n') +" & vbLf
+        js = js & "      (available.length ? '\n\nAvailable toolbox controls in this project:\n' + available.join(', ') : '');" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function idle(e) {" & vbLf
+        js = js & "    return e.isInFullFormMode === true && !e.pendingChangesCount && !e.pendingUndoPoint &&" & vbLf
+        js = js & "      !e.outstandingSerializationRequests && !e.isSyncingToLiveForm && !e.isInitialSync &&" & vbLf
+        js = js & "      !e.multiChangeNestCount && !e.multiAdditions && !e.multiChangesByControlID;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function availabilityReason(job) {" & vbLf
+        js = js & "    var sourceEditor = job.source && job.source.openEditorNode;" & vbLf
+        js = js & "    if (!sourceEditor) return 'waiting for source editor';" & vbLf
+        js = js & "    if (!sourceEditor.monacoModelInstance) return 'waiting for source Monaco model';" & vbLf
+        js = js & "    if (job.phase === 'open' && job.formOpened === false) return 'waiting to open form designer';" & vbLf
+        js = js & "    var formEditor = job.form && job.form.openEditorNode;" & vbLf
+        js = js & "    if (!formEditor) return 'waiting for form editor';" & vbLf
+        js = js & "    if (!formEditor.domContainer || !formEditor.domContainer.globalVars) return 'waiting for form designer DOM';" & vbLf
+        js = js & "    var designer = formEditor.domContainer.globalVars;" & vbLf
+        js = js & "    if (!designer.state || !designer.state.item || !designer.state.item.form) return 'waiting for form state';" & vbLf
+        js = js & "    if (!designer.designer || !designer.designer.properties) return 'waiting for designer root properties';" & vbLf
+        js = js & "    return 'waiting for editors';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function idleReason(e) {" & vbLf
+        js = js & "    if (!e) return 'missing designer';" & vbLf
+        js = js & "    var parts = [];" & vbLf
+        js = js & "    if (e.isInFullFormMode !== true) parts.push('isInFullFormMode=' + String(e.isInFullFormMode));" & vbLf
+        js = js & "    if (e.pendingChangesCount) parts.push('pendingChanges=' + e.pendingChangesCount);" & vbLf
+        js = js & "    if (e.pendingUndoPoint) parts.push('pendingUndoPoint');" & vbLf
+        js = js & "    if (e.outstandingSerializationRequests) parts.push('outstandingSerialization=' + e.outstandingSerializationRequests);" & vbLf
+        js = js & "    if (e.isSyncingToLiveForm) parts.push('isSyncingToLiveForm');" & vbLf
+        js = js & "    if (e.isInitialSync) parts.push('isInitialSync');" & vbLf
+        js = js & "    if (e.multiChangeNestCount) parts.push('multiChangeNest=' + e.multiChangeNestCount);" & vbLf
+        js = js & "    if (e.multiAdditions) parts.push('multiAdditions');" & vbLf
+        js = js & "    if (e.multiChangesByControlID) parts.push('multiChangesByControlID');" & vbLf
+        js = js & "    if (e.exampleSocket && e.exampleSocket.readyState !== undefined && e.exampleSocket.readyState !== 1) {" & vbLf
+        js = js & "      parts.push('wsReadyState=' + e.exampleSocket.readyState);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (e.resyncOverlay && e.resyncOverlay.style && e.resyncOverlay.style.visibility === 'visible') {" & vbLf
+        js = js & "      parts.push('resyncOverlay=visible');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (e.progressBarInnerText && /error/i.test(String(e.progressBarInnerText.innerText || ''))) {" & vbLf
+        js = js & "      parts.push('load=' + String(e.progressBarInnerText.innerText).slice(0, 64));" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return parts.length ? parts.join(', ') : 'busy';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function apply(job, editors) {" & vbLf
+        js = js & "    var saved = job.capture, e = editors.designer, args = job.args;" & vbLf
+        js = js & "    var specs = validateControl(args, saved);" & vbLf
+        js = js & "    need(idle(e), 'fullForm designer has pending initialization/changes; read_form again');" & vbLf
+        js = js & "    need(typeof deserializeControls === 'function' && typeof undoPoint === 'function', 'missing native batch paste/undo helpers');" & vbLf
+        js = js & "    /* Native paste calls addControl internally. Its temporary clsid argument is" & vbLf
+        js = js & "     * t.clsid (undefined for native clipboard JSON); the same native function" & vbLf
+        js = js & "     * subsequently copies the verified _clsid and queues that complete JSON in" & vbLf
+        js = js & "     * multiAdditions. Never add a persistent, invented clsid alias to work around it. */" & vbLf
+        js = js & "    need(e.selectedTool && e.selectedTool.clsid !== '{5724D906-E1EE-455E-9FE3-BB322399766F}', 'select the pointer tool before adding controls');" & vbLf
+        js = js & "    need(e.exampleSocket && typeof e.exampleSocket.send === 'function' && (e.exampleSocket.readyState === undefined || e.exampleSocket.readyState === 1), 'designer image server is not connected');" & vbLf
+        js = js & "    var maximum = -1;" & vbLf
+        js = js & "    rows(e.state.item.form).forEach(function (row) { if (uint(row.control.TabIndex)) maximum = Math.max(maximum, row.control.TabIndex); });" & vbLf
+        js = js & "    need(maximum < 2147483647, 'TabIndex limit reached');" & vbLf
+        js = js & "    /* One running TabIndex counter spans the WHOLE batch, in request order:" & vbLf
+        js = js & "     * each root control first, then (when it is a Frame) its own children" & vbLf
+        js = js & "     * right after it -- the same numbering a single call already used for a" & vbLf
+        js = js & "     * Frame plus its children, just repeated per batch item. */" & vbLf
+        js = js & "    var tabCounter = maximum + 1;" & vbLf
+        js = js & "    var propsList = specs.map(function (spec) {" & vbLf
+        js = js & "      var one = makeProps(spec, e, e.designer.properties, tabCounter++, saved.designer.state.item.form[0], false);" & vbLf
+        js = js & "      /* Child bounds are relative to the Frame (native getControlFromProperties" & vbLf
+        js = js & "       * passes the Frame as container). */" & vbLf
+        js = js & "      if (own(spec, 'children')) {" & vbLf
+        js = js & "        one._children = spec.children.map(function (child) { return makeProps(child, e, e.designer.properties, tabCounter++, one, true); });" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return one;" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    need(tabCounter - 1 <= 2147483647, 'TabIndex limit reached');" & vbLf
+        js = js & "    current(job); checkCapture(job, saved);" & vbLf
+        js = js & "    grant = null; /* consume authorization before the native mutating entry point */" & vbLf
+        js = js & "    job.mutationStarted = true;" & vbLf
+        js = js & "    var controls, originalError, beforeControls = e.allControls.slice(), beforeChildren = Array.from(e.designer.children || []);" & vbLf
+        js = js & "    try { controls = deserializeControls(e, JSON.stringify(propsList), e.designer, true, false, false); }" & vbLf
+        js = js & "    catch (error) { originalError = error; }" & vbLf
+        js = js & "    job.applied = e.allControls.length !== beforeControls.length || e.allControls.some(function (ctl, index) { return ctl !== beforeControls[index]; }) ||" & vbLf
+        js = js & "      Array.from(e.designer.children || []).some(function (ctl, index) { return ctl !== beforeChildren[index]; });" & vbLf
+        js = js & "    try { job.applied = job.applied || signature(serializeForm(e)) !== saved.liveSignature || signature(e.state.item.form) !== saved.stateSignature; }" & vbLf
+        js = js & "    catch (inspectionError) { if (!originalError) originalError = inspectionError; }" & vbLf
+        js = js & "    if (originalError) throw originalError;" & vbLf
+        js = js & "    need(Array.isArray(controls) && controls.length === specs.length &&" & vbLf
+        js = js & "      controls.every(function (ctl) { return ctl && ctl.properties && e.allControls.indexOf(ctl) >= 0; })," & vbLf
+        js = js & "      'native batch paste did not return exactly ' + specs.length + ' registered control(s)');" & vbLf
+        js = js & "    job.applied = true; job.specs = specs; job.control = controls[0];" & vbLf
+        js = js & "    current(job); undoPoint(e); /* native pendingUndoPoint waits for -5 response */" & vbLf
+        js = js & "    job.phase = 'verify';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function verify(job) {" & vbLf
+        js = js & "    var saved = job.capture, ed = available(job); need(ed, 'editor disappeared after mutation');" & vbLf
+        js = js & "    need(ed.designer === saved.designer && ed.designer.designer === saved.designerRoot && ed.model === saved.model && ed.sourceEditor === saved.sourceEditor && ed.formEditor === saved.formEditor, 'editor identity changed after mutation');" & vbLf
+        js = js & "    need(job.source.ideVersionId === saved.sourceVersion && ed.model.getVersionId() === saved.modelVersion && ed.model.getValue() === saved.sourceText, 'source changed after designer mutation');" & vbLf
+        js = js & "    var e = ed.designer, specs = job.specs;" & vbLf
+        js = js & "    if (e.pendingChangesCount || e.pendingUndoPoint || e.outstandingSerializationRequests) {" & vbLf
+        js = js & "      job.waitReason = 'verify: ' + idleReason(e);" & vbLf
+        js = js & "      return null;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var live = serializeForm(e), state = e.state.item.form;" & vbLf
+        js = js & "    var stateRows = rows(state), liveRows = rows(live);" & vbLf
+        js = js & "    function checkOne(ctl, spec, label, isChild) {" & vbLf
+        js = js & "      var resolved = resolveControlType(spec.type, e, isChild);" & vbLf
+        js = js & "      var meta = resolved.meta;" & vbLf
+        js = js & "      var geometryOk = ctl.Name === spec.name && ctl._className === resolved.type && String(ctl._clsid || '').toUpperCase() === resolved.clsid.toUpperCase();" & vbLf
+        js = js & "      if (meta.geom === 'line') {" & vbLf
+        js = js & "        geometryOk = geometryOk && ctl.X1 === spec.x1 && ctl.Y1 === spec.y1 && ctl.X2 === spec.x2 && ctl.Y2 === spec.y2;" & vbLf
+        js = js & "      } else {" & vbLf
+        js = js & "        /* A closed ComboBox is always one dropdown row tall; the native designer" & vbLf
+        js = js & "         * clamps Height to that row size from FontSize/style, irrespective of the" & vbLf
+        js = js & "         * requested value and of IntegralHeight. Verify x/y/width exactly and only" & vbLf
+        js = js & "         * require a positive native Height for ComboBox. */" & vbLf
+        js = js & "        var nativeSize = spec.type === 'ComboBox' || (meta && meta.nativeSize === true);" & vbLf
+        js = js & "        geometryOk = geometryOk && ctl.Left === spec.left && ctl.Top === spec.top &&" & vbLf
+        js = js & "          (nativeSize ? uint(ctl.Width) && ctl.Width > 0 : ctl.Width === spec.width) &&" & vbLf
+        js = js & "          (nativeSize ? uint(ctl.Height) && ctl.Height > 0 : ctl.Height === spec.height);" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      need(geometryOk, label + ' properties did not verify');" & vbLf
+        js = js & "      if (own(spec, 'text')) {" & vbLf
+        js = js & "        var prop = CAPTION_TYPES.indexOf(spec.type) >= 0 ? 'Caption' : TEXT_TYPES.indexOf(spec.type) >= 0 ? 'Text' : null;" & vbLf
+        js = js & "        need(prop && ctl[prop] === spec.text, label + ' text did not verify');" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    function checkTree(ctl, spec, label) {" & vbLf
+        js = js & "      checkOne(ctl, spec, label, false);" & vbLf
+        js = js & "      if (own(spec, 'children')) {" & vbLf
+        js = js & "        need(ctl._className === 'Frame' && Array.isArray(ctl._children), label + ' is not a native container');" & vbLf
+        js = js & "        need(ctl._children.length === spec.children.length, label + ' child count did not verify');" & vbLf
+        js = js & "        spec.children.forEach(function (childSpec, i) { checkOne(ctl._children[i], childSpec, label + '.' + childSpec.name, true); });" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    /* Every control in the batch must resolve uniquely before ANY of them is" & vbLf
+        js = js & "     * checked in detail: a half-verified batch is not a safe partial result," & vbLf
+        js = js & "     * since the host has no per-item rollback -- only the whole native paste" & vbLf
+        js = js & "     * is undoable as one unit. */" & vbLf
+        js = js & "    for (var i = 0; i < specs.length; i++) {" & vbLf
+        js = js & "      var lower = specs[i].name.toLowerCase();" & vbLf
+        js = js & "      var stateMatches = stateRows.filter(function (r) { return r.control.Name.toLowerCase() === lower; });" & vbLf
+        js = js & "      var liveMatches = liveRows.filter(function (r) { return r.control.Name.toLowerCase() === lower; });" & vbLf
+        js = js & "      if (stateMatches.length === 0 || liveMatches.length === 0) {" & vbLf
+        js = js & "        job.waitReason = 'verify: new control not yet in state/live';" & vbLf
+        js = js & "        return null;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      need(stateMatches.length === 1 && liveMatches.length === 1 &&" & vbLf
+        js = js & "        e.allControls.filter(function (ctl) { return ctl.properties && ctl.properties.Name.toLowerCase() === lower; }).length === 1," & vbLf
+        js = js & "        'new control identity is not unique');" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    specs.forEach(function (spec) {" & vbLf
+        js = js & "      var lower = spec.name.toLowerCase();" & vbLf
+        js = js & "      var stateCtl = stateRows.filter(function (r) { return r.control.Name.toLowerCase() === lower; })[0].control;" & vbLf
+        js = js & "      var liveCtl = liveRows.filter(function (r) { return r.control.Name.toLowerCase() === lower; })[0].control;" & vbLf
+        js = js & "      checkTree(stateCtl, spec, 'new control ' + spec.name);" & vbLf
+        js = js & "      checkTree(liveCtl, spec, 'new control ' + spec.name);" & vbLf
+        js = js & "    });" & vbLf
+        js = js & "    need(signature(state) === signature(live), 'committed form and live form do not match');" & vbLf
+        js = js & "    var before = JSON.parse(saved.liveFormText), after = JSON.parse(JSON.stringify(state));" & vbLf
+        js = js & "    need(Array.isArray(after[0]._children), 'new control is not a root form child');" & vbLf
+        js = js & "    var addedNames = specs.map(function (spec) { return spec.name; });" & vbLf
+        js = js & "    after[0]._children = after[0]._children.filter(function (ctl) { return addedNames.indexOf(ctl.Name) < 0; });" & vbLf
+        js = js & "    if (!own(before[0], '_children') && after[0]._children.length === 0) delete after[0]._children;" & vbLf
+        js = js & "    need(signature(before) === signature(after), 'unrelated form properties changed during mutation');" & vbLf
+        js = js & "    var summary = specs.map(function (spec) { return spec.type + ' ' + spec.name; }).join(', ');" & vbLf
+        js = js & "    return terminal(job, '', { wrote: true, needsRead: true, sourceText: saved.sourceText, formText: JSONstringifyOrdered(state, '\t')," & vbLf
+        js = js & "      text: 'ok: added ' + summary + ' in designer (px); not saved or compiled' });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* ---- Task B: edit one scalar property of one existing control ---- */" & vbLf
+        js = js & "  function applyEdit(job, editors) {" & vbLf
+        js = js & "    var saved = job.capture, e = editors.designer, args = job.args;" & vbLf
+        js = js & "    need(idle(e), 'fullForm designer has pending initialization/changes; read_form again');" & vbLf
+        js = js & "    need(typeof changeProperty === 'function' && typeof prepareForMultipleChangeProperties === 'function' && typeof handleMultipleChangeProperties === 'function' && typeof undoPoint === 'function', 'missing native property/undo helpers');" & vbLf
+        js = js & "    var target = checkEditProp(args, saved);" & vbLf
+        js = js & "    var ctl = findControlRows(e.state.item.form, args.name);" & vbLf
+        js = js & "    need(ctl.length === 1 && ctl[0].control === target, 'target control identity changed after read_form');" & vbLf
+        js = js & "    /* Native changeProperty() needs the real control node (with .properties)," & vbLf
+        js = js & "     * not the serialized plain object. Match by name in the live control table. */" & vbLf
+        js = js & "    var resolved = resolveLiveNode(e, args.name, target);" & vbLf
+        js = js & "    need(resolved.node, 'target control node is not present in the designer; read_form again');" & vbLf
+        js = js & "    var liveNode = resolved.node;" & vbLf
+        js = js & "    if (resolved.note) job.note = resolved.note;" & vbLf
+        js = js & "    need(liveNode.properties[args.property] === target[args.property], 'live control property differs from captured state; read_form again');" & vbLf
+        js = js & "    current(job); checkCapture(job, saved);" & vbLf
+        js = js & "    grant = null;" & vbLf
+        js = js & "    job.mutationStarted = true;" & vbLf
+        js = js & "    var originalError;" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      prepareForMultipleChangeProperties(e);" & vbLf
+        js = js & "      changeProperty(e, liveNode, args.property, args.value);" & vbLf
+        js = js & "      handleMultipleChangeProperties(e);" & vbLf
+        js = js & "    } catch (error) { originalError = error; }" & vbLf
+        js = js & "    /* Use editSignature (not signature) for the applied check: native" & vbLf
+        js = js & "     * changeProperty writes _propertyChanged_* marker keys, and a no-op edit" & vbLf
+        js = js & "     * must not be reported as a real write just because a marker appeared. */" & vbLf
+        js = js & "    try { job.applied = editSignature(serializeForm(e)) !== editSignature(JSON.parse(saved.liveFormText)) || editSignature(e.state.item.form) !== editSignature(JSON.parse(saved.formText)); }" & vbLf
+        js = js & "    catch (inspectionError) { if (!originalError) originalError = inspectionError; }" & vbLf
+        js = js & "    if (originalError) throw originalError;" & vbLf
+        js = js & "    current(job); undoPoint(e);" & vbLf
+        js = js & "    job.phase = 'verify-edit';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  /* Remove one control through the host's own deletion path. The host's" & vbLf
+        js = js & "   * deleteControl marks the node for the compiler, so the .tbform and the" & vbLf
+        js = js & "   * source member are updated by the same round trip a manual delete uses. */" & vbLf
+        js = js & "  function applyRemove(job, editors) {" & vbLf
+        js = js & "    var saved = job.capture, e = editors.designer, args = job.args;" & vbLf
+        js = js & "    need(idle(e), 'fullForm designer has pending initialization/changes; read_form again');" & vbLf
+        js = js & "    need(typeof deleteControl === 'function' && typeof prepareForMultipleChangeProperties === 'function' && typeof handleMultipleChangeProperties === 'function' && typeof undoPoint === 'function', 'missing native delete/undo helpers');" & vbLf
+        js = js & "    var liveNode = liveNodeOf(saved, args.name);" & vbLf
+        js = js & "    need(liveNode, 'the control is not in the designer; read_form again');" & vbLf
+        js = js & "    current(job); checkCapture(job, saved);" & vbLf
+        js = js & "    grant = null;" & vbLf
+        js = js & "    job.mutationStarted = true;" & vbLf
+        js = js & "    var beforeControls = e.allControls.slice();" & vbLf
+        js = js & "    var originalError;" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      if (typeof doLayoutChanges === 'function') {" & vbLf
+        js = js & "        doLayoutChanges(function () {" & vbLf
+        js = js & "          prepareForMultipleChangeProperties(e);" & vbLf
+        js = js & "          deleteControl(e, liveNode);" & vbLf
+        js = js & "          handleMultipleChangeProperties(e);" & vbLf
+        js = js & "        });" & vbLf
+        js = js & "      } else {" & vbLf
+        js = js & "        prepareForMultipleChangeProperties(e);" & vbLf
+        js = js & "        deleteControl(e, liveNode);" & vbLf
+        js = js & "        handleMultipleChangeProperties(e);" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (typeof refreshPendingControls === 'function') refreshPendingControls(e);" & vbLf
+        js = js & "    } catch (error) { originalError = error; }" & vbLf
+        js = js & "    job.applied = e.allControls.length !== beforeControls.length ||" & vbLf
+        js = js & "      e.allControls.some(function (ctl, index) { return ctl !== beforeControls[index]; });" & vbLf
+        js = js & "    try { job.applied = job.applied || signature(serializeForm(e)) !== saved.liveSignature; }" & vbLf
+        js = js & "    catch (inspectionError) { if (!originalError) originalError = inspectionError; }" & vbLf
+        js = js & "    if (originalError) throw originalError;" & vbLf
+        js = js & "    need(job.applied, 'the designer did not change');" & vbLf
+        js = js & "    current(job); undoPoint(e);" & vbLf
+        js = js & "    job.phase = 'verify-remove';" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  /* The removal is verified against BOTH the live form and the committed" & vbLf
+        js = js & "   * state: the control must be gone from the designer and from the form the" & vbLf
+        js = js & "   * compiler has accepted. */" & vbLf
+        js = js & "  function verifyRemove(job) {" & vbLf
+        js = js & "    var saved = job.capture, ed = available(job);" & vbLf
+        js = js & "    need(ed, 'editor disappeared after mutation');" & vbLf
+        js = js & "    need(ed.designer === saved.designer && ed.model === saved.model && ed.sourceEditor === saved.sourceEditor && ed.formEditor === saved.formEditor, 'editor identity changed after mutation');" & vbLf
+        js = js & "    need(job.source.ideVersionId === saved.sourceVersion && ed.model.getVersionId() === saved.modelVersion, 'source changed after designer mutation');" & vbLf
+        js = js & "    var e = ed.designer, args = job.args;" & vbLf
+        js = js & "    if (e.pendingChangesCount || e.pendingUndoPoint || e.outstandingSerializationRequests) {" & vbLf
+        js = js & "      job.waitReason = 'verify: ' + idleReason(e);" & vbLf
+        js = js & "      return null;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var live = serializeForm(e), state = e.state.item.form;" & vbLf
+        js = js & "    need(findControlRows(live, args.name).length === 0, 'the control is still in the designer');" & vbLf
+        js = js & "    need(findControlRows(state, args.name).length === 0, 'the control is still in the committed form');" & vbLf
+        js = js & "    /* The source member is NOT removed here. Say so, and say what is left, so" & vbLf
+        js = js & "     * the model can clean the source with the code tools. */" & vbLf
+        js = js & "    var leftovers = sourceMentionsOf(saved.sourceText, args.name);" & vbLf
+        js = js & "    var note = 'ok: removed ' + args.name + ' from the designer; not saved or compiled';" & vbLf
+        js = js & "    if (leftovers.length) {" & vbLf
+        js = js & "      note = note + '. The source still mentions ' + args.name + ': ' + leftovers.join('; ') +" & vbLf
+        js = js & "        '. Remove those with the code tools (replace_text) if the control should be gone for good.';" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return terminal(job, '', { wrote: true, needsRead: true, sourceText: saved.sourceText, formText: JSONstringifyOrdered(state, '\t'), text: note });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  /* The lines of the .twin source that still mention a control name: its" & vbLf
+        js = js & "   * member declaration and its event handlers. */" & vbLf
+        js = js & "  function sourceMentionsOf(sourceText, name) {" & vbLf
+        js = js & "    var out = [];" & vbLf
+        js = js & "    if (typeof sourceText !== 'string') return out;" & vbLf
+        js = js & "    var lines = sourceText.split('\n');" & vbLf
+        js = js & "    for (var i = 0; i < lines.length; i++) {" & vbLf
+        js = js & "      var line = lines[i];" & vbLf
+        js = js & "      if (line.indexOf(name) < 0) continue;" & vbLf
+        js = js & "      var trimmed = line.trim();" & vbLf
+        js = js & "      if (/^(Public |Private |Friend |Protected )?(WithEvents )?[A-Za-z_][A-Za-z0-9_]*\s+As\s+/i.test(trimmed)) {" & vbLf
+        js = js & "        out.push('member declaration: ' + trimmed);" & vbLf
+        js = js & "      } else if (/^(Public |Private |Friend |Protected )?Sub\s+/i.test(trimmed) && trimmed.indexOf(name) >= 0) {" & vbLf
+        js = js & "        out.push('event handler: ' + trimmed);" & vbLf
+        js = js & "      } else if (new RegExp('\\b' + name + '\\b').test(trimmed)) {" & vbLf
+        js = js & "        out.push('reference: ' + trimmed);" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    return out.slice(0, 8);" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "" & vbLf
+        js = js & "  function verifyEdit(job) {" & vbLf
+        js = js & "    var saved = job.capture, ed = available(job); need(ed, 'editor disappeared after mutation');" & vbLf
+        js = js & "    need(ed.designer === saved.designer && ed.designer.designer === saved.designerRoot && ed.model === saved.model && ed.sourceEditor === saved.sourceEditor && ed.formEditor === saved.formEditor, 'editor identity changed after mutation');" & vbLf
+        js = js & "    need(job.source.ideVersionId === saved.sourceVersion && ed.model.getVersionId() === saved.modelVersion && ed.model.getValue() === saved.sourceText, 'source changed after designer mutation');" & vbLf
+        js = js & "    var e = ed.designer, args = job.args;" & vbLf
+        js = js & "    if (e.pendingChangesCount || e.pendingUndoPoint || e.outstandingSerializationRequests) {" & vbLf
+        js = js & "      job.waitReason = 'verify: ' + idleReason(e);" & vbLf
+        js = js & "      return null;" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var live = serializeForm(e), state = e.state.item.form;" & vbLf
+        js = js & "    need(editSignature(state) === editSignature(live), 'committed form and live form do not match after property edit');" & vbLf
+        js = js & "    var stateRows = findControlRows(state, args.name), liveRows = findControlRows(live, args.name);" & vbLf
+        js = js & "    need(stateRows.length === 1 && liveRows.length === 1, 'target control identity is not unique after edit');" & vbLf
+        js = js & "    need(editValueEquals(stateRows[0].control, args.property, args.value) && editValueEquals(liveRows[0].control, args.property, args.value), 'property value did not verify');" & vbLf
+        js = js & "    /* Everything else must be byte-for-byte unchanged: apply the same scalar" & vbLf
+        js = js & "     * edit to the saved live baseline and compare full normalized signatures. */" & vbLf
+        js = js & "    var before = JSON.parse(saved.liveFormText), after = JSON.parse(JSON.stringify(state));" & vbLf
+        js = js & "    var beforeRows = findControlRows(before, args.name);" & vbLf
+        js = js & "    need(beforeRows.length === 1, 'baseline target control not unique');" & vbLf
+        js = js & "    beforeRows[0].control[args.property] = args.value;" & vbLf
+        js = js & "    need(editSignature(before) === editSignature(after), 'unrelated form properties changed during property edit');" & vbLf
+        js = js & "    var okText = 'ok: set ' + args.name + '.' + args.property + ' in designer; not saved or compiled';" & vbLf
+        js = js & "    if (job.note) okText = okText + ' (' + job.note + ')';" & vbLf
+        js = js & "    return terminal(job, '', { wrote: true, needsRead: true, sourceText: saved.sourceText, formText: JSONstringifyOrdered(state, '\t')," & vbLf
+        js = js & "      text: okText });" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function start(raw, ready) {" & vbLf
+        js = js & "    var q = strictJSON(raw, 100000);" & vbLf
+        js = js & "    keys(q, ['schema', 'id', 'epoch', 'project', 'op', 'sourcePath', 'snapshot', 'actionBaseline', 'arguments'], ['schema', 'id', 'epoch', 'project', 'op', 'sourcePath', 'snapshot', 'actionBaseline', 'arguments']);" & vbLf
+        js = js & "    need(q.schema === 1 && typeof q.id === 'string' && q.id.length > 0 && q.id.length <= 256, 'invalid request identity');" & vbLf
+        js = js & "    if (processed.has(q.id)) {" & vbLf
+        js = js & "      var cached = processed.get(q.id); need(cached.raw === raw, 'request id reused with different content'); return { cached: cached.result, pending: !cached.result };" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    need(processed.size < MAX_IDS, 'request cache exhausted; reopen the pane');" & vbLf
+        js = js & "    var job = { q: q, raw: raw, project: ready.project, root: fs.tree.rootFolder, crash: ready.crash, started: Date.now(), phase: 'open', applied: false };" & vbLf
+        js = js & "    processed.set(q.id, { raw: raw, result: null });" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      need(!ready.error, ready.error); need(q.epoch === epoch && typeof q.project === 'string' && diskKey(q.project) === diskKey(ready.project), 'stale project or bridge epoch');" & vbLf
+        js = js & "      need(q.op === 'read_form' || q.op === 'add_form_control' || q.op === 'set_form_property' || q.op === 'remove_form_control', 'unsupported form operation');" & vbLf
+        js = js & "      need(typeof q.snapshot === 'string', 'invalid snapshot token');" & vbLf
+        js = js & "      job.args = strictJSON(q.arguments, 20000);" & vbLf
+        js = js & "      if (q.op === 'read_form') {" & vbLf
+        js = js & "        grant = null; keys(job.args, ['path'], []); need(q.snapshot === '', 'read_form does not accept a snapshot token');" & vbLf
+        js = js & "        resolve(job); current(job); openNative(job.source);" & vbLf
+        js = js & "        if (job.source.openEditorNode && job.source.openEditorNode.monacoModelInstance) {" & vbLf
+        js = js & "          current(job); openNative(job.form); job.formOpened = true;" & vbLf
+        js = js & "        } else {" & vbLf
+        js = js & "          job.formOpened = false;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      } else {" & vbLf
+        js = js & "        need(grant && grant.token === q.snapshot && grant.epoch === epoch && diskKey(grant.project) === diskKey(ready.project), 'snapshot missing, consumed or stale; read_form first');" & vbLf
+        js = js & "        need(ready.crash === grant.crash, 'compiler crash history changed since read_form');" & vbLf
+        js = js & "        job.sourcePath = grant.sourcePath; job.formPath = grant.formPath; job.source = grant.saved.source; job.form = grant.saved.form; job.capture = grant.saved;" & vbLf
+        js = js & "        need(pathKey(q.sourcePath) === pathKey(job.sourcePath), 'source target changed; read_form again');" & vbLf
+        js = js & "        current(job); checkCapture(job, job.capture);" & vbLf
+        js = js & "        /* Only these synchronous, side-effect-free argument validators can" & vbLf
+        js = js & "         * yield a recoverable failure. Snapshot/lifecycle/JSON/native errors" & vbLf
+        js = js & "         * remain terminal even if no write has been observed. */" & vbLf
+        js = js & "        try {" & vbLf
+        js = js & "          if (q.op === 'set_form_property') checkEditProp(job.args, job.capture);" & vbLf
+        js = js & "          else if (q.op === 'remove_form_control') checkRemoveTarget(job.args, job.capture);" & vbLf
+        js = js & "          else validateControl(job.args, job.capture);" & vbLf
+        js = js & "        } catch (validationError) {" & vbLf
+        js = js & "          if (!validationError.tbaiValidation) throw validationError;" & vbLf
+        js = js & "          grant = null;" & vbLf
+        js = js & "          return { cached: terminal(job, String(validationError.message || validationError), { recoverable: true }) };" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        job.phase = q.op === 'set_form_property' ? 'apply-edit' : q.op === 'remove_form_control' ? 'apply-remove' : 'apply';" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      return { job: job };" & vbLf
+        js = js & "    } catch (error) { grant = null; return { cached: terminal(job, String(error.message || error)) }; }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  function dispose() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    if (active) {" & vbLf
+        js = js & "      var target = root.querySelector('#tbaiFormState');" & vbLf
+        js = js & "      var result = terminal(active, 'form bridge disposed; request cancelled');" & vbLf
+        js = js & "      if (target) target.value = JSON.stringify(result);" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    dead = true; grant = null; if (timer) clearInterval(timer); timer = 0;" & vbLf
+        js = js & "    if (root.__tbaiFormDispose === dispose) delete root.__tbaiFormDispose;" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  root.__tbaiFormDispose = dispose;" & vbLf
+        js = js & "  function tick() {" & vbLf
+        js = js & "    if (dead) return;" & vbLf
+        js = js & "    var owner = root.host || root; if (owner.isConnected === false) { dispose(); return; }" & vbLf
+        js = js & "    var request = root.querySelector('#tbaiFormRequest'), target = root.querySelector('#tbaiFormState');" & vbLf
+        js = js & "    if (!request || !target) { dispose(); return; }" & vbLf
+        js = js & "    var ready = readiness(); request.title = JSON.stringify(ready);" & vbLf
+        js = js & "    if (active && request.value !== active.raw) {" & vbLf
+        js = js & "      var cancelled = terminal(active, 'request cancelled or superseded'); grant = null;" & vbLf
+        js = js & "      if (!request.value) { target.value = JSON.stringify(cancelled); return; }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    if (!request.value) return;" & vbLf
+        js = js & "    if (!active) {" & vbLf
+        js = js & "      try {" & vbLf
+        js = js & "        var next = start(request.value, ready);" & vbLf
+        js = js & "        if (next.cached) { target.value = JSON.stringify(next.cached); return; }" & vbLf
+        js = js & "        if (next.pending) return;" & vbLf
+        js = js & "        active = next.job;" & vbLf
+        js = js & "      } catch (error) { grant = null; target.value = JSON.stringify(terminal({ q: {}, project: ready.project }, String(error.message || error))); return; }" & vbLf
+        js = js & "    }" & vbLf
+        js = js & "    var job = active;" & vbLf
+        js = js & "    try {" & vbLf
+        js = js & "      current(job);" & vbLf
+        js = js & "      var timeoutDetail = job.waitReason ? ' (' + job.waitReason + ')' : '';" & vbLf
+        js = js & "      need(Date.now() - job.started < DEADLINE, 'timeout: form operation was not verified within 30 seconds' + timeoutDetail);" & vbLf
+        js = js & "      if (job.phase === 'verify' || job.phase === 'verify-edit' || job.phase === 'verify-remove') {" & vbLf
+        js = js & "        var verified = job.phase === 'verify-edit' ? verifyEdit(job) : job.phase === 'verify-remove' ? verifyRemove(job) : verify(job);" & vbLf
+        js = js & "        if (verified) target.value = JSON.stringify(verified); return;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (job.phase === 'open' && !job.formOpened && job.source.openEditorNode && job.source.openEditorNode.monacoModelInstance) {" & vbLf
+        js = js & "        current(job); openNative(job.form); job.formOpened = true;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      var ed = available(job);" & vbLf
+        js = js & "      if (!ed) { job.waitReason = availabilityReason(job); job.stable = null; return; }" & vbLf
+        js = js & "      if (job.phase === 'open') {" & vbLf
+        js = js & "        if (ed.designer.progressBarInnerText && /^error\s+804\b/i.test(String(ed.designer.progressBarInnerText.innerText || ''))) {" & vbLf
+        js = js & "          need(false, 'form designer failed to connect to compiler image server (' + String(ed.designer.progressBarInnerText.innerText).slice(0, 64) + ')');" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "        if (ed.designer.resyncOverlay && ed.designer.resyncOverlay.style && ed.designer.resyncOverlay.style.visibility === 'visible') {" & vbLf
+        js = js & "          if (!job.resyncAttempted && ed.designer.resyncButton && typeof ed.designer.resyncButton.onclick === 'function') {" & vbLf
+        js = js & "            job.resyncAttempted = true;" & vbLf
+        js = js & "            job.waitReason = 'resyncOverlay auto-resync triggered';" & vbLf
+        js = js & "            job.stable = null;" & vbLf
+        js = js & "            ed.designer.resyncButton.onclick();" & vbLf
+        js = js & "            return;" & vbLf
+        js = js & "          }" & vbLf
+        js = js & "          job.waitReason = 'resyncOverlay visible: ' + idleReason(ed.designer);" & vbLf
+        js = js & "          job.stable = null;" & vbLf
+        js = js & "          return;" & vbLf
+        js = js & "        }" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (!idle(ed.designer)) { job.waitReason = 'designer not idle: ' + idleReason(ed.designer); job.stable = null; return; }" & vbLf
+        js = js & "      if (job.phase === 'apply' || job.phase === 'apply-edit' || job.phase === 'apply-remove') {" & vbLf
+        js = js & "        checkCapture(job, job.capture);" & vbLf
+        js = js & "        var pendingKey = job.capture.stateSignature + '|' + job.capture.liveSignature;" & vbLf
+        js = js & "        if (!job.stable || job.stable.key !== pendingKey) { job.waitReason = 'waiting for 750ms stable snapshot'; job.stable = { key: pendingKey, since: Date.now() }; return; }" & vbLf
+        js = js & "        if (Date.now() - job.stable.since < 750) { job.waitReason = 'waiting for 750ms stable snapshot'; return; }" & vbLf
+        js = js & "        if (job.phase === 'apply-edit') applyEdit(job, ed);" & vbLf
+        js = js & "        else if (job.phase === 'apply-remove') applyRemove(job, ed);" & vbLf
+        js = js & "        else apply(job, ed); return;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      var invNames = invisibleControlNames(ed.designer);" & vbLf
+        js = js & "      var normState = normalized(ed.designer.state.item.form), normLive = normalized(serializeForm(ed.designer));" & vbLf
+        js = js & "      if (!retainsExplicit(normState, normLive, invNames)) {" & vbLf
+        js = js & "        job.waitReason = 'state/live mismatch: ' + firstRetainsDiff(normState, normLive, invNames);" & vbLf
+        js = js & "        job.stable = null;" & vbLf
+        js = js & "        return;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      var candidate = capture(job, ed);" & vbLf
+        js = js & "      var stableKey = candidate.stateSignature + '|' + candidate.liveSignature + '|' + candidate.sourceText + '|' + candidate.sourceVersion + '|' + candidate.formVersion + '|' + candidate.modelVersion;" & vbLf
+        js = js & "      if (!job.stable || job.stable.key !== stableKey || job.stable.model !== ed.model || job.stable.designer !== ed.designer || job.stable.sourceEditor !== ed.sourceEditor || job.stable.formEditor !== ed.formEditor) {" & vbLf
+        js = js & "        job.waitReason = 'waiting for 750ms stable snapshot';" & vbLf
+        js = js & "        job.stable = { key: stableKey, since: Date.now(), model: ed.model, designer: ed.designer, sourceEditor: ed.sourceEditor, formEditor: ed.formEditor }; return;" & vbLf
+        js = js & "      }" & vbLf
+        js = js & "      if (Date.now() - job.stable.since < 750) { job.waitReason = 'waiting for 750ms stable snapshot'; return; }" & vbLf
+        js = js & "      job.capture = candidate;" & vbLf
+        js = js & "      var token = epoch + '-snapshot-' + (++sequence);" & vbLf
+        js = js & "      grant = { token: token, epoch: epoch, project: job.project, crash: job.crash, sourcePath: job.sourcePath, formPath: job.formPath, saved: job.capture };" & vbLf
+        js = js & "      target.value = JSON.stringify(terminal(job, '', { readOk: true, snapshot: token, sourceText: job.capture.sourceText, formText: job.capture.formText, text: summarize(job, job.capture) }));" & vbLf
+        js = js & "    } catch (error) { grant = null; target.value = JSON.stringify(terminal(job, String(error.message || error))); }" & vbLf
+        js = js & "  }" & vbLf
+        js = js & "  timer = setInterval(tick, 100); tick();" & vbLf
+        js = js & "})();" & vbLf
+        js = js & "" & vbLf
+        BridgeScript = js
+    End Function
+End Module

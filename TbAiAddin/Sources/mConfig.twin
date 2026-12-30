@@ -1,0 +1,1181 @@
+' AiEndpoint -- one AI service the add-in can talk to.
+'
+' The user may have several: one for OpenAI, one for a local model, one for
+' a company proxy. Each has a protocol (the two supported are OpenAI's chat
+' completions and Anthropic's messages), a base address, an API key, a
+' model name, and the request settings.
+
+Public Class AiEndpoint
+    ' A new endpoint with the default settings. The defaults are set here
+    ' rather than in a factory, so that every "New AiEndpoint" has them:
+    ' a factory left the fields empty when the settings were read back.
+    Public Sub New()
+        Protocol = "openai"
+        BaseUrl = "http://127.0.0.1:3425/v1"
+        Model = "auto/glm-5.3-flash"
+        ThinkingLevel = "high"
+        MaxRetries = 5
+        TimeoutMs = 120000
+        Temperature = 0
+        AutoTemperature = False
+        SourceCharLimit = 0
+    End Sub
+
+    Public Id As String                 ' a stable id, so a rename keeps the key
+    Public Name As String                ' what the user calls it
+    Public Protocol As String            ' "openai" or "anthropic"
+    Public BaseUrl As String             ' the address, without the path
+    Public ApiKey As String
+    Public Model As String
+    Public ThinkingLevel As String       ' "off", "low", "medium", "high"
+    Public MaxRetries As Long
+    Public TimeoutMs As Long
+    Public Temperature As Double
+    Public AutoTemperature As Boolean    ' True only when a temperature was explicitly set
+    Public SourceCharLimit As Long       ' Attached source characters; 0 = automatic default
+    Public KeyDecryptFailed As Boolean
+    Public UnrecoveredKeyBlob As String
+
+    Public Function Clone() As AiEndpoint
+        Dim copy As New AiEndpoint
+        copy.Id = Id
+        copy.Name = Name
+        copy.Protocol = Protocol
+        copy.BaseUrl = BaseUrl
+        copy.ApiKey = ApiKey
+        copy.Model = Model
+        copy.ThinkingLevel = ThinkingLevel
+        copy.MaxRetries = MaxRetries
+        copy.TimeoutMs = TimeoutMs
+        copy.Temperature = Temperature
+        copy.AutoTemperature = AutoTemperature
+        copy.SourceCharLimit = SourceCharLimit
+        copy.KeyDecryptFailed = KeyDecryptFailed
+        copy.UnrecoveredKeyBlob = UnrecoveredKeyBlob
+        Set Clone = copy
+    End Function
+
+    ' The address the request goes to, for the protocol: the four endpoints
+    ' differ in their path as well as their body, so both are derived from
+    ' the protocol here.
+    Public Function RequestUrl() As String
+        Dim base As String = Trim$(BaseUrl)
+        If Right$(base, 1) = "/" Then base = Left$(base, Len(base) - 1)
+        Select Case LCase$(Protocol)
+            Case "anthropic", "claude"
+                RequestUrl = base & "/v1/messages"
+            Case "gemini"
+                ' Gemini names the model in the path and the key in a query
+                ' parameter, not in a header.
+                RequestUrl = base & "/v1beta/models/" & Model & ":generateContent?key=" & ApiKey
+            Case "openai-responses"
+                RequestUrl = base & "/responses"
+            Case Else
+                RequestUrl = base & "/chat/completions"
+        End Select
+    End Function
+
+    ' Streaming URL for the protocol: Gemini uses :streamGenerateContent?alt=sse,
+    ' while the other three endpoints share the same path as non-streaming POST.
+    Public Function StreamRequestUrl() As String
+        Dim base As String = Trim$(BaseUrl)
+        If Right$(base, 1) = "/" Then base = Left$(base, Len(base) - 1)
+        Select Case LCase$(Protocol)
+            Case "gemini"
+                StreamRequestUrl = base & "/v1beta/models/" & Model & ":streamGenerateContent?alt=sse&key=" & ApiKey
+            Case Else
+                StreamRequestUrl = RequestUrl()
+        End Select
+    End Function
+
+    ' The address a GET for the model list goes to, for the protocol. The
+    ' OpenAI-compatible ones expose {base}/models; Anthropic needs /v1/models
+    ' and its two headers; Gemini lists models under /v1beta/models with the
+    ' key in the query string.
+    Public Function ModelsUrl() As String
+        Dim base As String = Trim$(BaseUrl)
+        If Right$(base, 1) = "/" Then base = Left$(base, Len(base) - 1)
+        Select Case LCase$(Protocol)
+            Case "anthropic", "claude"
+                ModelsUrl = base & "/v1/models"
+            Case "gemini"
+                ModelsUrl = base & "/v1beta/models?key=" & ApiKey
+            Case Else
+                ModelsUrl = base & "/models"
+        End Select
+    End Function
+
+    ' The key, with most of it hidden: how much of it there is, without
+    ' showing it.
+    Public Function MaskedKey() As String
+        Dim key As String = ApiKey
+        If Len(key) = 0 Then
+            MaskedKey = "(not set)"
+        ElseIf Len(key) <= 8 Then
+            MaskedKey = String$(Len(key), "*")
+        Else
+            MaskedKey = Left$(key, 4) & String$(Len(key) - 8, "*") & Right$(key, 4)
+        End If
+    End Function
+
+End Class
+
+Public Module mConfig
+
+    ' A model id can contain U+00B7 MIDDLE DOT (e.g. "oc/OC · GLM-5.3-Flash
+    ' Free"), which some fonts here draw as a box and which looks almost
+    ' exactly like the U+2022 BULLET we use to separate base and model in an
+    ' endpoint's display name. For DISPLAY ONLY, replace that dot with a
+    ' space (the surrounding spaces remain, so it reads "oc/OC  GLM-...").
+    ' The original id is still what goes to the API and what is stored.
+    Public Function ModelDisplayOf(ByVal model As String) As String
+        Dim dot As String = ChrW$(183)
+        Dim out As String = model
+        Dim p As Long = InStr(out, dot)
+        Do While p > 0
+            out = Left$(out, p - 1) & " " & Mid$(out, p + 1)
+            p = InStr(out, dot)
+        Loop
+        ModelDisplayOf = out
+    End Function
+
+    ' The whole config lives in one INI file under %APPDATA%\twinBASIC\
+    ' (e.g. C:\Users\<user>\AppData\Roaming\twinBASIC\TbAi.ini).
+    ' It is read once into mValues at Load; Save rewrites the file from the
+    ' in-memory endpoints, so there are no stale trailing rows to clean.
+    Private mValues As Collection
+    Private mIniPath As String
+    Private mPanePinned As Boolean
+    Private mLanguage As String
+    Private mSaveSucceeded As Boolean
+    Private mIsLoading As Boolean
+    ' Set when an endpoint's ApiKey could not be protected on Save (encryption
+    ' failed, so it was written in the pre-existing plain-text form -- never a
+    ' lost key, only a missed protection) or could not be recovered on Load
+    ' (DPAPI could not decrypt it, most likely because the INI is being read
+    ' under a different Windows user/profile than the one that encrypted it;
+    ' the endpoint's ApiKey is then "" rather than garbage ciphertext, so the
+    ' user re-enters it instead of unknowingly sending an unusable key).
+    Private mKeyDecryptFailed As Boolean
+    Private mKeyDecryptDetail As String
+    Private mKeyEncryptFailed As Boolean
+    Private mKeyEncryptDetail As String
+
+    Private Sub ClearKeyWarnings()
+        mKeyDecryptFailed = False
+        mKeyDecryptDetail = ""
+        mKeyEncryptFailed = False
+        mKeyEncryptDetail = ""
+    End Sub
+
+    Public Function LastKeyWarning() As String
+        Dim decMsg As String = ""
+        If mKeyDecryptFailed Then
+            Dim detailText As String = mKeyDecryptDetail
+            If detailText = "invalid_hex" Then
+                detailText = mI18n.T("config.keyInvalidHex", "无效的加密数据编码")
+            ElseIf detailText = "invalid_length" Then
+                detailText = mI18n.T("config.keyInvalidLength", "解密后的密钥字节长度无效")
+            End If
+            decMsg = mI18n.T("config.keyDecryptFailed", "已保存的 API 密钥无法解密（{detail}），可能是在另一个 Windows 账户下保存的；请重新输入。")
+            decMsg = Replace$(decMsg, "{detail}", detailText)
+        End If
+        Dim encMsg As String = ""
+        If mKeyEncryptFailed Then
+            encMsg = mI18n.T("config.keyEncryptFailed", "API 密钥本次未能加密保存（{detail}），已按原文保存。")
+            encMsg = Replace$(encMsg, "{detail}", mKeyEncryptDetail)
+        End If
+        If Len(decMsg) > 0 And Len(encMsg) > 0 Then
+            LastKeyWarning = decMsg & " " & encMsg
+        ElseIf Len(decMsg) > 0 Then
+            LastKeyWarning = decMsg
+        Else
+            LastKeyWarning = encMsg
+        End If
+    End Function
+
+    Public Property Get SaveSucceeded() As Boolean
+        SaveSucceeded = mSaveSucceeded
+    End Property
+
+    Private Sub RecordKeyDecryptWarning(ByVal detail As String)
+        If mKeyDecryptFailed Then Exit Sub
+        mKeyDecryptFailed = True
+        mKeyDecryptDetail = detail
+    End Sub
+
+    Private Sub RecordKeyEncryptWarning(ByVal detail As String)
+        If mKeyEncryptFailed Then Exit Sub
+        mKeyEncryptFailed = True
+        mKeyEncryptDetail = detail
+    End Sub
+
+    Public Property Get PanePinned() As Boolean
+        PanePinned = mPanePinned
+    End Property
+
+    Public Sub SetPanePinned(ByVal value As Boolean)
+        Dim previous As Boolean = mPanePinned
+        mPanePinned = value
+        Save
+        If Not mSaveSucceeded Then
+            mPanePinned = previous
+            Err.Raise 5, , mI18n.T("config.savePinFailed", "无法保存面板固定设置；固定状态未更改。")
+        End If
+    End Sub
+
+    Public Property Get Language() As String
+        If Len(mLanguage) > 0 Then
+            Language = mLanguage
+        Else
+            Language = "zh-CN"
+        End If
+    End Property
+
+    Public Sub SetLanguage(ByVal code As String)
+        Dim nextCode As String = Trim$(code)
+        If Len(nextCode) = 0 Then nextCode = "zh-CN"
+        Dim previous As String = mLanguage
+        mLanguage = nextCode
+        Save
+        If Not mSaveSucceeded Then
+            mLanguage = previous
+            Err.Raise 5, , mI18n.T("config.saveLangFailed", "无法保存语言设置；语言未更改。")
+        End If
+    End Sub
+
+    Private Const INI_NAME As String = "TbAi.ini"
+    Private Const REG_ROOT As String = "Software\twinBASIC\TbAi"
+
+    ' ---------------------------------------------------------- API key encryption
+    '
+    ' ApiKey used to be written to the INI through IniEscape alone, which only
+    ' escapes non-ASCII characters (so Chinese text survives), never encrypts
+    ' anything: a saved key sat in TbAi.ini in plain, human-readable text,
+    ' visible to anything that can read the file (another local account with
+    ' access to the IDE's addins folder, a backup, a support bundle the file
+    ' is attached to). ProtectApiKey/DecryptApiKey below wrap it with Windows
+    ' DPAPI (CryptProtectData/CryptUnprotectData): the OS, not this add-in,
+    ' derives and holds the actual encryption key from the current Windows
+    ' user's own login credentials, so the stored blob is only ever readable
+    ' again under that same Windows user account on this machine. No entropy
+    ' or password of our own is layered on top: anyone who can already run
+    ' code as that Windows user can call CryptUnprotectData on any of that
+    ' user's DPAPI blobs regardless, so there is nothing a self-managed extra
+    ' secret would protect against that the OS-level guarantee does not
+    ' already cover -- and a self-managed secret would need its own, separate,
+    ' equally hard storage problem.
+    '
+    ' A value that does not start with API_KEY_MARKER is NOT encrypted: this
+    ' is what makes an existing TbAi.ini (saved by a version before this one)
+    ' keep loading its keys exactly as before. The next Save re-writes every
+    ' endpoint's key through ProtectApiKey, so plain-text keys are protected
+    ' the first time the settings are saved again; nothing needs a manual
+    ' one-time migration step.
+    Private Const API_KEY_MARKER As String = "dpapi1$"
+    Private Const CRYPTPROTECT_UI_FORBIDDEN As Long = &H1
+
+    Private Type CRYPT_DATA_BLOB
+        cbData As Long
+        pbData As LongPtr
+    End Type
+
+    Private Declare PtrSafe Function CryptProtectData Lib "crypt32" ( _
+        ByRef pDataIn As CRYPT_DATA_BLOB, ByVal szDataDescr As LongPtr, _
+        ByVal pOptionalEntropy As LongPtr, ByVal pvReserved As LongPtr, _
+        ByVal pPromptStruct As LongPtr, ByVal dwFlags As Long, _
+        ByRef pDataOut As CRYPT_DATA_BLOB) As Long
+    Private Declare PtrSafe Function CryptUnprotectData Lib "crypt32" ( _
+        ByRef pDataIn As CRYPT_DATA_BLOB, ByVal ppszDataDescr As LongPtr, _
+        ByVal pOptionalEntropy As LongPtr, ByVal pvReserved As LongPtr, _
+        ByVal pPromptStruct As LongPtr, ByVal dwFlags As Long, _
+        ByRef pDataOut As CRYPT_DATA_BLOB) As Long
+    Private Declare PtrSafe Sub KeyCopyMemory Lib "kernel32" Alias "RtlMoveMemory" ( _
+        ByVal Destination As LongPtr, ByVal Source As LongPtr, ByVal Length As Long)
+    Private Declare PtrSafe Function KeyLocalFree Lib "kernel32" Alias "LocalFree" ( _
+        ByVal hMem As LongPtr) As LongPtr
+
+    ' Two hex characters per byte, lowercase, no separators -- plain ASCII
+    ' text the INI's line-based format can hold without any further escaping.
+    Private Function HexEncode(ByRef bytes() As Byte, ByVal count As Long) As String
+        Dim out As String = ""
+        Dim i As Long
+        For i = 0 To count - 1
+            out = out & Right$("0" & Hex$(bytes(i)), 2)
+        Next
+        HexEncode = LCase$(out)
+    End Function
+
+    Private Function TryHexDigit(ByVal ch As String, ByRef value As Long) As Boolean
+        Dim c As String = LCase$(ch)
+        If c >= "0" And c <= "9" Then
+            value = AscW(c) - AscW("0")
+            TryHexDigit = True
+        ElseIf c >= "a" And c <= "f" Then
+            value = AscW(c) - AscW("a") + 10
+            TryHexDigit = True
+        End If
+    End Function
+
+    Private Function HexDecode(ByVal hex As String, ByRef bytes() As Byte) As Boolean
+        Dim n As Long = Len(hex)
+        If n = 0 Or n Mod 2 <> 0 Then Exit Function
+        Dim byteCount As Long = n \ 2
+        ReDim bytes(0 To byteCount - 1)
+        Dim i As Long
+        For i = 0 To byteCount - 1
+            Dim hi As Long, lo As Long
+            If Not TryHexDigit(Mid$(hex, i * 2 + 1, 1), hi) Then Exit Function
+            If Not TryHexDigit(Mid$(hex, i * 2 + 2, 1), lo) Then Exit Function
+            bytes(i) = CByte(hi * 16 + lo)
+        Next
+        HexDecode = True
+    End Function
+
+    ' A VB String's bytes (UTF-16LE, LenB(text) of them) are handed to DPAPI
+    ' as an opaque blob -- there is no separate UTF-8 encode/decode step, and
+    ' none is needed: DPAPI does not interpret the bytes, only re-produces the
+    ' exact same ones on CryptUnprotectData, so round-tripping the string's
+    ' own native byte representation is both simpler and lossless for any
+    ' character the key could contain. "" is left alone (no marker, nothing
+    ' to protect) so an endpoint with no key saved still reads as "".
+    Public Function ProtectApiKey(ByVal plain As String) As String
+        If Len(plain) = 0 Then Exit Function
+        On Error GoTo Failed
+        Dim inBlob As CRYPT_DATA_BLOB
+        inBlob.cbData = LenB(plain)
+        inBlob.pbData = StrPtr(plain)
+        Dim outBlob As CRYPT_DATA_BLOB
+        If CryptProtectData(inBlob, 0, 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, outBlob) = 0 Then _
+            Err.Raise 5, , "CryptProtectData failed"
+        Dim bytes() As Byte
+        ReDim bytes(0 To outBlob.cbData - 1)
+        KeyCopyMemory VarPtr(bytes(0)), outBlob.pbData, outBlob.cbData
+        KeyLocalFree outBlob.pbData
+        ProtectApiKey = API_KEY_MARKER & HexEncode(bytes, outBlob.cbData)
+        Exit Function
+    Failed:
+        ' Never lose the key over a failed encryption attempt: fall back to
+        ' the pre-existing plain-text behaviour (unmarked, so DecryptApiKey
+        ' reads it back as plain text too, with no double-encoding risk).
+        RecordKeyEncryptWarning Err.Description
+        ProtectApiKey = plain
+    End Function
+
+    ' A value with no API_KEY_MARKER prefix is legacy plain text (from a
+    ' settings file this version has not re-saved yet, or a key that fell
+    ' back to plain text in ProtectApiKey) and is returned unchanged. A
+    ' value that does carry the marker but fails to decrypt (wrong Windows
+    ' user/profile, corrupted blob, DPAPI master key unavailable) returns ""
+    ' rather than the raw ciphertext or hex text -- sending that as a
+    ' request's Authorization header would just be a confusing, silent
+    ' authentication failure instead of the clear "the key is empty" state
+    ' the settings view already handles.
+    Private Function DecryptApiKey(ByVal storedValue As String, Optional ByRef decryptFailed As Boolean = False) As String
+        decryptFailed = False
+        DecryptApiKey = storedValue
+        If Left$(storedValue, Len(API_KEY_MARKER)) <> API_KEY_MARKER Then Exit Function
+        On Error GoTo Failed
+        Dim hex As String = Mid$(storedValue, Len(API_KEY_MARKER) + 1)
+        Dim bytes() As Byte
+        If Not HexDecode(hex, bytes) Then Err.Raise 5, , "invalid_hex"
+        Dim inBlob As CRYPT_DATA_BLOB
+        inBlob.cbData = UBound(bytes) - LBound(bytes) + 1
+        inBlob.pbData = VarPtr(bytes(0))
+        Dim outBlob As CRYPT_DATA_BLOB
+        Dim hasOutBlob As Boolean
+        If CryptUnprotectData(inBlob, 0, 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, outBlob) = 0 Then _
+            Err.Raise 5, , "CryptUnprotectData failed"
+        hasOutBlob = True
+        If outBlob.cbData < 0 Or (outBlob.cbData Mod 2) <> 0 Then _
+            Err.Raise 5, , "invalid_length"
+        Dim resultChars As Long = outBlob.cbData \ 2
+        Dim result As String = ""
+        If resultChars > 0 Then
+            result = String$(resultChars, vbNullChar)
+            KeyCopyMemory StrPtr(result), outBlob.pbData, outBlob.cbData
+        End If
+        If outBlob.pbData <> 0 Then KeyLocalFree outBlob.pbData
+        hasOutBlob = False
+        DecryptApiKey = result
+        Exit Function
+    Failed:
+        Dim desc As String = Err.Description
+        On Error Resume Next
+        If hasOutBlob And outBlob.pbData <> 0 Then KeyLocalFree outBlob.pbData
+        On Error GoTo 0
+        decryptFailed = True
+        RecordKeyDecryptWarning desc
+        DecryptApiKey = ""
+    End Function
+
+    ' GetModuleFileNameW(0) gives the running IDE's exe path; trimming the
+    ' file name leaves its folder, and "addins" sits beside it. A LongPtr is
+    ' required for the module handle in a win64 build (see the Windows API
+    ' tutorial's measured case). Returns "" on failure.
+    Private Declare PtrSafe Function GetModuleFileNameW Lib "kernel32" ( _
+        ByVal hModule As LongPtr, ByVal lpFilename As LongPtr, ByVal nSize As Long) As Long
+    Private Declare PtrSafe Function GetFileAttributesW Lib "kernel32" ( _
+        ByVal lpFileName As LongPtr) As Long
+    Private Declare PtrSafe Function GetTempFileNameW Lib "kernel32" (ByVal folder As LongPtr, ByVal prefix As LongPtr, ByVal unique As Long, ByVal output As LongPtr) As Long
+    Private Declare PtrSafe Function ReplaceFileW Lib "kernel32" (ByVal target As LongPtr, ByVal replacement As LongPtr, ByVal backup As LongPtr, ByVal flags As Long, ByVal exclude As LongPtr, ByVal reserved As LongPtr) As Long
+    Private Declare PtrSafe Function MoveFileExW Lib "kernel32" (ByVal source As LongPtr, ByVal target As LongPtr, ByVal flags As Long) As Long
+    Private Declare PtrSafe Function CopyFileW Lib "kernel32" (ByVal lpExistingFileName As LongPtr, ByVal lpNewFileName As LongPtr, ByVal bFailIfExists As Long) As Long
+    Private Declare PtrSafe Function DeleteFileW Lib "kernel32" (ByVal path As LongPtr) As Long
+
+    ' GetModuleFileNameW(0) reports the process the add-in actually runs in:
+    ' the compiler under <IDE>\bin, not the IDE's root exe. The settings file
+    ' belongs in the IDE root's addins folder, so strip a trailing "\bin".
+    Private Function ExeFolder() As String
+        On Error GoTo Failed
+        Dim buf As String = String$(260, vbNullChar)
+        Dim n As Long = GetModuleFileNameW(0, StrPtr(buf), 260)
+        If n <= 0 Then Exit Function
+        Dim full As String = Left$(buf, n)
+        Dim p As Long = InStrRev(full, "\")
+        If p > 0 Then
+            Dim folder As String = Left$(full, p - 1)
+            If LCase$(Right$(folder, 4)) = "\bin" Then
+                folder = Left$(folder, Len(folder) - 4)
+            End If
+            ExeFolder = folder
+        End If
+        Exit Function
+    Failed:
+        ExeFolder = ""
+    End Function
+
+    Public Function LegacyAddinsFolder() As String
+        Dim folder As String = ExeFolder()
+        If Len(folder) > 0 Then
+            LegacyAddinsFolder = folder & "\addins"
+        End If
+    End Function
+
+    Public Function IniPath() As String
+        If Len(mIniPath) > 0 Then
+            IniPath = mIniPath
+            Exit Function
+        End If
+        Dim appData As String = Trim$(Environ$("APPDATA"))
+        Do While Len(appData) > 1 And Right$(appData, 1) = "\"
+            appData = Left$(appData, Len(appData) - 1)
+        Loop
+        If Len(appData) > 0 Then
+            mIniPath = appData & "\twinBASIC\" & INI_NAME
+        Else
+            Dim folder As String = ExeFolder()
+            If Len(folder) > 0 Then
+                mIniPath = folder & "\addins\" & INI_NAME
+            Else
+                mIniPath = INI_NAME
+            End If
+        End If
+        IniPath = mIniPath
+    End Function
+
+    Private Function FileExists(ByVal path As String) As Boolean
+        On Error Resume Next
+        FileExists = (GetFileAttributesW(StrPtr(path)) <> -1)
+        On Error GoTo 0
+    End Function
+
+    Private Sub EnsureDirectoryRecursive(ByVal folder As String)
+        If Len(folder) <= 3 Then Exit Sub
+        If GetFileAttributesW(StrPtr(folder)) <> -1 Then Exit Sub
+        Dim sep As Long = InStrRev(folder, "\")
+        If sep > 3 Then EnsureDirectoryRecursive Left$(folder, sep - 1)
+        MkDir folder
+    End Sub
+
+    ' Creates the config folder recursively if it does not already exist,
+    ' so Open ... For Output cannot fail on a fresh profile.
+    Private Sub EnsureIniFolder()
+        On Error Resume Next
+        Dim path As String = IniPath()
+        Dim p As Long = InStrRev(path, "\")
+        If p > 1 Then
+            EnsureDirectoryRecursive Left$(path, p - 1)
+        End If
+        On Error GoTo 0
+    End Sub
+
+    Private Sub MigrateLegacyIniIfNeeded()
+        On Error Resume Next
+        Dim target As String = IniPath()
+        If FileExists(target) Then Exit Sub
+        Dim legacyExe As String = LegacyAddinsFolder()
+        Dim candidate1 As String = ""
+        If Len(legacyExe) > 0 Then candidate1 = legacyExe & "\" & INI_NAME
+        Dim appData As String = Trim$(Environ$("APPDATA"))
+        Do While Len(appData) > 1 And Right$(appData, 1) = "\"
+            appData = Left$(appData, Len(appData) - 1)
+        Loop
+        Dim candidate2 As String = ""
+        If Len(appData) > 0 Then candidate2 = appData & "\twinBASIC\addins\" & INI_NAME
+
+        Dim src As String = ""
+        If Len(candidate1) > 0 And LCase$(candidate1) <> LCase$(target) Then
+            If FileExists(candidate1) Then src = candidate1
+        End If
+        If Len(src) = 0 And Len(candidate2) > 0 And LCase$(candidate2) <> LCase$(target) Then
+            If FileExists(candidate2) Then src = candidate2
+        End If
+        If Len(src) = 0 Then Exit Sub
+        EnsureIniFolder
+        CopyFileW StrPtr(src), StrPtr(target), 1
+        On Error GoTo 0
+    End Sub
+
+    Private Sub SetIniValue(ByVal fullKey As String, ByVal value As String)
+        On Error Resume Next
+        mValues.Remove fullKey
+        Err.Clear
+        mValues.Add value, fullKey
+    End Sub
+
+    ' Parses "key=value" lines into mValues, keyed "section|key". The INI we
+    ' write has a [section] line; keys after it belong to that section.
+    Private Sub LoadIni()
+        Set mValues = New Collection
+        Dim path As String = IniPath()
+        If Not FileExists(path) Then Exit Sub
+        On Error GoTo Failed
+        Dim f As Integer = FreeFile
+        Dim line As String
+        Dim section As String = "General"
+        Dim eq As Long
+        Dim k As String
+        Dim v As String
+        Open path For Input As #f
+        Do Until EOF(f)
+            Line Input #f, line
+            line = Trim$(line)
+            If Len(line) = 0 Then GoTo NextLine
+            If Left$(line, 1) = "[" And Right$(line, 1) = "]" Then
+                section = Mid$(line, 2, Len(line) - 2)
+                GoTo NextLine
+            End If
+            eq = InStr(line, "=")
+            If eq > 1 Then
+                k = Left$(line, eq - 1)
+                v = IniUnescape(Mid$(line, eq + 1))
+                SetIniValue section & "|" & k, v
+            End If
+NextLine:
+        Loop
+        Close #f
+        Exit Sub
+    Failed:
+        On Error Resume Next
+        Close #f
+        On Error GoTo 0
+    End Sub
+
+    ' Print # writes ANSI in the system codepage, so a non-ASCII character
+    ' (the bullet in "base • model", a Chinese base name) is turned into '?'.
+    ' Escape every value as \uXXXX while writing and decode it while reading,
+    ' so the INI stays pure ASCII and no data is lost.
+    Private Function IniEscape(ByVal s As String) As String
+        Dim out As String = ""
+        Dim i As Long
+        For i = 1 To Len(s)
+            Dim ch As String = Mid$(s, i, 1)
+            Dim code As Long = AscW(ch)
+            If code < 0 Then code = code + 65536
+            If code < 32 Or code > 127 Then
+                out = out & "\u" & Right$("0000" & Hex$(code), 4)
+            Else
+                out = out & ch
+            End If
+        Next
+        IniEscape = out
+    End Function
+
+    Private Function TryParseHex4(ByVal hx As String, ByRef cp As Long) As Boolean
+        If Len(hx) <> 4 Then Exit Function
+        Dim d0 As Long, d1 As Long, d2 As Long, d3 As Long
+        If Not TryHexDigit(Mid$(hx, 1, 1), d0) Then Exit Function
+        If Not TryHexDigit(Mid$(hx, 2, 1), d1) Then Exit Function
+        If Not TryHexDigit(Mid$(hx, 3, 1), d2) Then Exit Function
+        If Not TryHexDigit(Mid$(hx, 4, 1), d3) Then Exit Function
+        cp = d0 * 4096 + d1 * 256 + d2 * 16 + d3
+        TryParseHex4 = True
+    End Function
+
+    Private Function IniUnescape(ByVal s As String) As String
+        Dim out As String = ""
+        Dim i As Long = 1
+        Dim cp As Long
+        Do While i <= Len(s)
+            If Mid$(s, i, 2) = "\u" And i + 5 <= Len(s) Then
+                If TryParseHex4(Mid$(s, i + 2, 4), cp) Then
+                    If cp > 32767 Then cp = cp - 65536
+                    out = out & ChrW$(cp)
+                    i = i + 6
+                Else
+                    out = out & Mid$(s, i, 1)
+                    i = i + 1
+                End If
+            Else
+                out = out & Mid$(s, i, 1)
+                i = i + 1
+            End If
+        Loop
+        IniUnescape = out
+    End Function
+
+    ' Looks a value up in the in-memory INI. Unknown keys give defaultValue.
+    Public Function ReadSetting(ByVal section As String, ByVal key As String, _
+                                ByVal defaultValue As String) As String
+        ReadSetting = defaultValue
+        If mValues Is Nothing Then Exit Function
+        On Error Resume Next
+        Dim v As Variant
+        v = mValues.Item(section & "|" & key)
+        If Err.Number = 0 Then ReadSetting = CStr(v)
+        On Error GoTo 0
+    End Function
+
+    ' These optional values use a dot in HTML/JSON, independently of locale.
+    ' Validate first; Val alone would silently accept a numeric prefix.
+    Public Function TryTemperature(ByVal text As String, ByRef value As Double) As Boolean
+        If Len(text) = 0 Or Len(text) > 32 Then Exit Function
+        Dim index As Long
+        Dim character As String
+        Dim hasPoint As Boolean
+        Dim hasExponent As Boolean
+        Dim digitCount As Long
+        Dim exponentDigits As Long
+        Dim exponentPosition As Long
+        For index = 1 To Len(text)
+            character = Mid$(text, index, 1)
+            If character = "." Then
+                If hasPoint Or hasExponent Then Exit Function
+                hasPoint = True
+            ElseIf character >= "0" And character <= "9" Then
+                If hasExponent Then
+                    exponentDigits = exponentDigits + 1
+                Else
+                    digitCount = digitCount + 1
+                End If
+            ElseIf character = "e" Or character = "E" Then
+                If hasExponent Or digitCount = 0 Then Exit Function
+                hasExponent = True
+                exponentPosition = index
+            ElseIf character = "+" Or character = "-" Then
+                If Not hasExponent Then Exit Function
+                If index <> exponentPosition + 1 Then Exit Function
+            Else
+                Exit Function
+            End If
+        Next
+        If digitCount = 0 Then Exit Function
+        If hasExponent And exponentDigits = 0 Then Exit Function
+        On Error GoTo InvalidValue
+        Dim parsed As Double = Val(text)
+        If parsed < 0 Or parsed > 2 Then Exit Function
+        value = parsed
+        TryTemperature = True
+        Exit Function
+    InvalidValue:
+        TryTemperature = False
+    End Function
+
+    Private Function TryNonnegativeLong(ByVal text As String, ByRef value As Long) As Boolean
+        If Len(text) = 0 Or Len(text) > 10 Then Exit Function
+        Dim parsed As Long
+        Dim index As Long
+        Dim character As String
+        Dim digit As Long
+        For index = 1 To Len(text)
+            character = Mid$(text, index, 1)
+            If character < "0" Or character > "9" Then Exit Function
+            digit = Asc(character) - Asc("0")
+            If parsed > 214748364 Then Exit Function
+            If parsed = 214748364 And digit > 7 Then Exit Function
+            parsed = parsed * 10 + digit
+        Next
+        value = parsed
+        TryNonnegativeLong = True
+    End Function
+
+    Public Function TryRetries(ByVal text As String, ByRef value As Long) As Boolean
+        Dim parsed As Long
+        If Not TryNonnegativeLong(text, parsed) Then Exit Function
+        If parsed > 100 Then Exit Function
+        value = parsed
+        TryRetries = True
+    End Function
+
+    Public Function TrySourceChars(ByVal text As String, ByRef value As Long) As Boolean
+        Dim parsed As Long
+        If Not TryNonnegativeLong(text, parsed) Then Exit Function
+        If parsed < 1000 Then Exit Function
+        value = parsed
+        TrySourceChars = True
+    End Function
+
+    ' Preserve the exact effective cap of the old Context token-labelled field.
+    ' An absent/zero legacy value becomes automatic, not a fabricated override.
+    Private Function LegacySourceChars(ByVal text As String) As Long
+        Dim legacy As Long
+        If Not TryNonnegativeLong(Trim$(text), legacy) Then Exit Function
+        If legacy = 0 Then Exit Function
+        Dim effective As Long = (legacy \ 4) * 4
+        If effective < 1000 Then effective = 1000
+        LegacySourceChars = effective
+    End Function
+
+    ' The four interfaces the add-in speaks. The values are what the settings
+    ' store, so they stay stable; the captions are what the drop down shows.
+    Public Const PROTOCOL_OPENAI As String = "openai"                  ' OpenAI Chat
+    Public Const PROTOCOL_OPENAI_RESPONSES As String = "openai-responses"
+    Public Const PROTOCOL_GEMINI As String = "gemini"
+    Public Const PROTOCOL_ANTHROPIC As String = "anthropic"            ' Claude
+
+    ' The caption a protocol is shown under.
+    Public Function ProtocolCaption(ByVal protocol As String) As String
+        Select Case LCase$(protocol)
+            Case PROTOCOL_OPENAI_RESPONSES
+                ProtocolCaption = "OpenAI Responses"
+            Case PROTOCOL_GEMINI
+                ProtocolCaption = "Gemini"
+            Case PROTOCOL_ANTHROPIC
+                ProtocolCaption = "Claude"
+            Case Else
+                ProtocolCaption = "OpenAI Chat"
+        End Select
+    End Function
+
+    ' The protocol a stored value means. Settings written by an older version
+    ' hold "openai" or "anthropic"; anything unknown is OpenAI Chat, which is
+    ' what an endpoint with no protocol was.
+    Public Function NormalizedProtocol(ByVal protocol As String) As String
+        Select Case LCase$(protocol)
+            Case PROTOCOL_OPENAI_RESPONSES, "openai-responses", "responses"
+                NormalizedProtocol = PROTOCOL_OPENAI_RESPONSES
+            Case PROTOCOL_GEMINI, "google-gemini"
+                NormalizedProtocol = PROTOCOL_GEMINI
+            Case PROTOCOL_ANTHROPIC, "claude", "anthropic-messages"
+                NormalizedProtocol = PROTOCOL_ANTHROPIC
+            Case Else
+                NormalizedProtocol = PROTOCOL_OPENAI
+        End Select
+    End Function
+
+    ' The default base address a protocol talks to, for a new endpoint.
+    Public Function DefaultBaseUrl(ByVal protocol As String) As String
+        Select Case LCase$(protocol)
+            Case PROTOCOL_OPENAI_RESPONSES
+                DefaultBaseUrl = "https://api.openai.com/v1"
+            Case PROTOCOL_GEMINI
+                DefaultBaseUrl = "https://generativelanguage.googleapis.com"
+            Case PROTOCOL_ANTHROPIC
+                DefaultBaseUrl = "https://api.anthropic.com"
+            Case Else
+                DefaultBaseUrl = "https://api.openai.com/v1"
+        End Select
+    End Function
+
+    ' Section / key names (used both in the INI and when reading legacy
+    ' registry settings during the one-time migration).
+    Private Const REG_ENDPOINTS As String = "Endpoints"
+    Private Const REG_COUNT As String = "EndpointCount"
+    Private Const REG_ACTIVE As String = "ActiveEndpoint"
+
+    ' The endpoints, in the order the user arranged them, and the id of the
+    ' one in use.
+    Private mEndpoints As Collection
+    Private mActiveId As String
+
+    ' One-time migration: if the INI does not exist yet but the old registry
+    ' settings do, read every legacy key into mValues, write the INI, then
+    ' remove the registry keys entirely. GetSetting/DeleteSetting are ONLY
+    ' used here; after migration the add-in never touches the registry.
+    Private Sub MigrateFromRegistry()
+        On Error Resume Next
+        Dim oldCount As Long = CLng(Val(GetSetting(REG_ROOT, "General", REG_COUNT, "0")))
+        If oldCount <= 0 Then
+            On Error GoTo 0
+            Exit Sub
+        End If
+        Dim keys(11) As String
+        keys(0) = "Id": keys(1) = "Name": keys(2) = "Protocol": keys(3) = "BaseUrl"
+        keys(4) = "ApiKey": keys(5) = "Model": keys(6) = "Thinking": keys(7) = "Retries"
+        keys(8) = "Timeout": keys(9) = "AutoTemperature": keys(10) = "Temperature": keys(11) = "Context"
+        Dim i As Long, k As Long
+        Dim v As String
+        For i = 1 To oldCount
+            For k = 0 To 11
+                v = GetSetting(REG_ROOT, REG_ENDPOINTS, keys(k) & CStr(i), "")
+                mValues.Add v, REG_ENDPOINTS & "|" & keys(k) & CStr(i)
+            Next
+        Next
+        mValues.Add CStr(oldCount), "General|" & REG_COUNT
+        mValues.Add GetSetting(REG_ROOT, "General", REG_ACTIVE, ""), "General|" & REG_ACTIVE
+        On Error GoTo 0
+        ' Write the INI from what we just read, then drop the registry tree.
+        ' Save uses mEndpoints, which Load has not filled yet, so we write the
+        ' raw values directly here.
+        WriteIniFromValues oldCount
+        On Error Resume Next
+        DeleteSetting REG_ROOT
+        On Error GoTo 0
+    End Sub
+
+    ' Writes the raw key/value pairs in mValues as an INI file. Used only by
+    ' the migration, before mEndpoints exists.
+    Private Sub WriteIniFromValues(ByVal count As Long)
+        On Error GoTo Failed
+        EnsureIniFolder
+        Dim path As String = IniPath()
+        Dim f As Integer = FreeFile
+        Open path For Output As #f
+        Print #f, "[General]"
+        Print #f, REG_COUNT & "=" & CStr(count)
+        Print #f, REG_ACTIVE & "=" & IniEscape(ReadSetting("General", REG_ACTIVE, ""))
+        Print #f, "[Endpoints]"
+        Dim i As Long, k As Long
+        Dim keys(11) As String
+        keys(0) = "Id": keys(1) = "Name": keys(2) = "Protocol": keys(3) = "BaseUrl"
+        keys(4) = "ApiKey": keys(5) = "Model": keys(6) = "Thinking": keys(7) = "Retries"
+        keys(8) = "Timeout": keys(9) = "AutoTemperature": keys(10) = "Temperature": keys(11) = "Context"
+        For i = 1 To count
+            For k = 0 To 11
+                Dim rawValue As String = ReadSetting(REG_ENDPOINTS, keys(k) & CStr(i), "")
+                If keys(k) = "ApiKey" Then rawValue = ProtectApiKey(rawValue)
+                Print #f, keys(k) & CStr(i) & "=" & IniEscape(rawValue)
+            Next
+        Next
+        Close #f
+        Exit Sub
+    Failed:
+        On Error Resume Next
+        Close #f
+        On Error GoTo 0
+    End Sub
+
+    Public Sub Load()
+        ClearKeyWarnings
+        mIsLoading = True
+        Set mEndpoints = New Collection
+        MigrateLegacyIniIfNeeded
+        LoadIni
+        If Not FileExists(IniPath()) Then MigrateFromRegistry
+        mPanePinned = (ReadSetting("General", "PanePinned", "0") = "1")
+        mLanguage = Trim$(ReadSetting("General", "Language", "zh-CN"))
+        If Len(mLanguage) = 0 Then mLanguage = "zh-CN"
+        ' The count is read defensively: a settings value that is not a
+        ' number must not stop the add-in from loading its endpoints.
+        Dim count As Long = 0
+        On Error Resume Next
+        count = CLng(Val(ReadSetting("General", REG_COUNT, "0")))
+        On Error GoTo 0
+        If count < 0 Then count = 0
+        If count > 100 Then count = 100
+        Dim i As Long
+        ' Declared here and created inside the loop: `Dim endpoint As New
+        ' AiEndpoint` in the loop is hoisted, and twinBASIC makes its one
+        ' instance per call, so every endpoint in the list would be the same
+        ' object and would keep only the last settings read.
+        Dim endpoint As AiEndpoint
+        ' An older AddEndpoint used `As New` and put the SAME object in every
+        ' slot, so saved settings can hold one id repeated in several rows.
+        ' ById would then always return the first row for that id. Skip a row
+        ' whose id was already seen; the next Save writes one clean row per
+        ' endpoint, so an affected user's data repairs itself on load.
+        Dim seen As Collection
+        Set seen = New Collection
+        Dim repaired As Boolean = False
+        For i = 1 To count
+            Dim id As String = ReadSetting(REG_ENDPOINTS, "Id" & CStr(i), "")
+            If Len(id) > 0 Then
+                Dim duplicate As Boolean = False
+                On Error Resume Next
+                Err.Clear
+                seen.Add id, id
+                If Err.Number <> 0 Then duplicate = True
+                On Error GoTo 0
+                If duplicate Then
+                    repaired = True
+                Else
+                    Set endpoint = New AiEndpoint
+                    endpoint.Id = id
+                    endpoint.Name = ReadSetting(REG_ENDPOINTS, "Name" & CStr(i), id)
+                    endpoint.Protocol = NormalizedProtocol(ReadSetting(REG_ENDPOINTS, "Protocol" & CStr(i), PROTOCOL_OPENAI))
+                    endpoint.BaseUrl = ReadSetting(REG_ENDPOINTS, "BaseUrl" & CStr(i), endpoint.BaseUrl)
+                    Dim storedKey As String = ReadSetting(REG_ENDPOINTS, "ApiKey" & CStr(i), "")
+                    Dim keyFailed As Boolean
+                    endpoint.ApiKey = DecryptApiKey(storedKey, keyFailed)
+                    endpoint.KeyDecryptFailed = keyFailed
+                    If keyFailed Then endpoint.UnrecoveredKeyBlob = storedKey
+                    endpoint.Model = ReadSetting(REG_ENDPOINTS, "Model" & CStr(i), endpoint.Model)
+                    endpoint.ThinkingLevel = ReadSetting(REG_ENDPOINTS, "Thinking" & CStr(i), endpoint.ThinkingLevel)
+                    Dim parsedRetries As Long
+                    If TryRetries(Trim$(ReadSetting(REG_ENDPOINTS, "Retries" & CStr(i), "")), parsedRetries) Then
+                        endpoint.MaxRetries = parsedRetries
+                    End If
+                    Dim parsedTimeout As Long
+                    If TryNonnegativeLong(Trim$(ReadSetting(REG_ENDPOINTS, "Timeout" & CStr(i), "")), parsedTimeout) Then
+                        If parsedTimeout >= 1 And parsedTimeout <= 2147483000 Then endpoint.TimeoutMs = parsedTimeout
+                    End If
+                    Dim temperatureText As String = Trim$(ReadSetting(REG_ENDPOINTS, "Temperature" & CStr(i), ""))
+                    Dim parsedTemperature As Double
+                    endpoint.AutoTemperature = False
+                    If Len(temperatureText) > 0 Then
+                        If ReadSetting(REG_ENDPOINTS, "AutoTemperature" & CStr(i), "1") = "1" Then
+                            If TryTemperature(Replace$(temperatureText, ",", "."), parsedTemperature) Then
+                                endpoint.Temperature = parsedTemperature
+                                endpoint.AutoTemperature = True
+                            End If
+                        End If
+                    End If
+                    ' A present-but-empty key means automatic, even if an old
+                    ' Context key is still present. Migrate only truly old rows.
+                    Dim sourceText As String = ReadSetting(REG_ENDPOINTS, "SourceChars" & CStr(i), "#legacy#")
+                    If sourceText = "#legacy#" Then
+                        endpoint.SourceCharLimit = LegacySourceChars(ReadSetting(REG_ENDPOINTS, "Context" & CStr(i), ""))
+                    Else
+                        Dim parsedSourceChars As Long
+                        If TrySourceChars(Trim$(sourceText), parsedSourceChars) Then endpoint.SourceCharLimit = parsedSourceChars
+                    End If
+                    mEndpoints.Add endpoint
+                End If
+            End If
+        Next
+        ' The active id must be read BEFORE the repair Save: Save writes
+        ' mActiveId, so saving while it is still "" would wipe ActiveEndpoint
+        ' and leave the add-in with no current endpoint.
+        On Error Resume Next
+        mActiveId = ReadSetting("General", REG_ACTIVE, "")
+        On Error GoTo 0
+        ' Write the deduplicated set straight back, so an affected user's
+        ' registry is clean from this startup on, not only after their next
+        ' edit. Save also clears any rows past the new count.
+        If repaired Then Save
+        ' A first run, or a settings file that has gone empty, gets one
+        ' endpoint so that the add-in is usable straight away.
+        If mEndpoints.Count = 0 Then
+            Dim fresh As New AiEndpoint
+            fresh.Id = NewId()
+            fresh.Name = "Default"
+            fresh.Protocol = PROTOCOL_OPENAI
+            fresh.BaseUrl = "http://127.0.0.1:3425/v1"
+            fresh.Model = "auto/glm-5.3-flash"
+            fresh.ThinkingLevel = "high"
+            fresh.MaxRetries = 5
+            fresh.TimeoutMs = 120000
+            fresh.Temperature = 0
+            fresh.AutoTemperature = False
+            fresh.SourceCharLimit = 0
+            mEndpoints.Add fresh
+            mActiveId = fresh.Id
+        End If
+        If Active() Is Nothing Then
+            mActiveId = mEndpoints(1).Id
+        End If
+        mIsLoading = False
+    End Sub
+
+    ' Rewrites the whole INI from the in-memory endpoints. Because the file
+    ' is replaced, there are no stale trailing rows to clean up (unlike the
+    ' old per-key registry Save). Values containing '=' or newlines are not
+    ' expected in these fields; a value with LF is truncated at it.
+    Public Sub Save()
+        On Error GoTo Failed
+        If Not mIsLoading Then ClearKeyWarnings
+        mSaveSucceeded = False
+        EnsureIniFolder
+        Dim path As String = IniPath()
+        Dim folder As String = Left$(path, InStrRev(path, "\"))
+        Dim prefix As String = "tai"
+        Dim buffer As String = String$(32768, vbNullChar)
+        Dim temporary As String
+        If GetTempFileNameW(StrPtr(folder), StrPtr(prefix), 0, StrPtr(buffer)) = 0 Then Err.Raise 5, , "无法创建设置临时文件"
+        temporary = Left$(buffer, InStr(buffer, vbNullChar) - 1)
+        Dim f As Integer = FreeFile
+        Open temporary For Output As #f
+        Print #f, "[General]"
+        Print #f, REG_COUNT & "=" & CStr(mEndpoints.Count)
+        Print #f, REG_ACTIVE & "=" & IniEscape(mActiveId)
+        If mPanePinned Then
+            Print #f, "PanePinned=1"
+        Else
+            Print #f, "PanePinned=0"
+        End If
+        Print #f, "Language=" & IniEscape(Language)
+        Print #f, "[Endpoints]"
+        Dim i As Long
+        For i = 1 To mEndpoints.Count
+            Dim endpoint As AiEndpoint = mEndpoints(i)
+            Dim n As String = CStr(i)
+            Print #f, "Id" & n & "=" & IniEscape(endpoint.Id)
+            Print #f, "Name" & n & "=" & IniEscape(endpoint.Name)
+            Print #f, "Protocol" & n & "=" & IniEscape(endpoint.Protocol)
+            Print #f, "BaseUrl" & n & "=" & IniEscape(endpoint.BaseUrl)
+            Dim keyOut As String
+            If Len(endpoint.ApiKey) = 0 And endpoint.KeyDecryptFailed And Len(endpoint.UnrecoveredKeyBlob) > 0 Then
+                keyOut = endpoint.UnrecoveredKeyBlob
+            Else
+                keyOut = ProtectApiKey(endpoint.ApiKey)
+            End If
+            Print #f, "ApiKey" & n & "=" & IniEscape(keyOut)
+            Print #f, "Model" & n & "=" & IniEscape(endpoint.Model)
+            Print #f, "Thinking" & n & "=" & IniEscape(endpoint.ThinkingLevel)
+            Print #f, "Retries" & n & "=" & CStr(endpoint.MaxRetries)
+            Print #f, "Timeout" & n & "=" & CStr(endpoint.TimeoutMs)
+            If endpoint.AutoTemperature Then
+                Print #f, "AutoTemperature" & n & "=1"
+            Else
+                Print #f, "AutoTemperature" & n & "=0"
+            End If
+            If endpoint.AutoTemperature Then
+                Print #f, "Temperature" & n & "=" & mJson.Number(endpoint.Temperature)
+            Else
+                ' Keep a numeric field for old versions; the flag carries unset.
+                Print #f, "Temperature" & n & "=0"
+            End If
+            If endpoint.SourceCharLimit > 0 Then
+                Print #f, "SourceChars" & n & "=" & CStr(endpoint.SourceCharLimit)
+            Else
+                Print #f, "SourceChars" & n & "="
+            End If
+            ' Older versions used Context with floor-to-four char semantics.
+            ' Keep a numeric fallback for rollback, never use it over SourceChars.
+            Print #f, "Context" & n & "=" & CStr(endpoint.SourceCharLimit)
+        Next
+        Close #f
+        ' Keep the previous complete INI if writing or replacement fails.
+        ' ReplaceFile preserves target metadata; absent targets use no-clobber move.
+        If FileExists(path) Then
+            If ReplaceFileW(StrPtr(path), StrPtr(temporary), 0, 0, 0, 0) = 0 Then Err.Raise 5, , "无法替换设置文件"
+        Else
+            If MoveFileExW(StrPtr(temporary), StrPtr(path), 8) = 0 Then Err.Raise 5, , "无法创建设置文件"
+        End If
+        mSaveSucceeded = True
+        Exit Sub
+    Failed:
+        On Error Resume Next
+        Close #f
+        If Len(temporary) > 0 Then DeleteFileW StrPtr(temporary)
+        On Error GoTo 0
+    End Sub
+
+    Public Property Get Count() As Long
+        Count = mEndpoints.Count
+    End Property
+
+    Public Property Get Active() As AiEndpoint
+        If mEndpoints Is Nothing Then Exit Property
+        Dim endpoint As AiEndpoint
+        For Each endpoint In mEndpoints
+            If endpoint.Id = mActiveId Then
+                Set Active = endpoint
+                Exit Property
+            End If
+        Next
+    End Property
+
+    ' The id of the endpoint in use.
+    Public Property Get ActiveId() As String
+        ActiveId = mActiveId
+    End Property
+
+    Public Sub SetActive(ByVal id As String)
+        mActiveId = id
+        Save
+    End Sub
+
+    ' The endpoint at a position in the list, or Nothing.
+    Public Function EndpointAt(ByVal index As Long) As AiEndpoint
+        If mEndpoints Is Nothing Then Exit Function
+        If index < 1 Or index > mEndpoints.Count Then Exit Function
+        Set EndpointAt = mEndpoints(index)
+    End Function
+
+    ' An endpoint by its id, or Nothing.
+    Public Function ById(ByVal id As String) As AiEndpoint
+        If mEndpoints Is Nothing Then Exit Function
+        Dim endpoint As AiEndpoint
+        For Each endpoint In mEndpoints
+            If endpoint.Id = id Then
+                Set ById = endpoint
+                Exit Function
+            End If
+        Next
+    End Function
+
+    ' A new endpoint, added and made the active one. The id is a new GUID,
+    ' so that a rename does not lose the API key.
+    Public Function AddEndpoint(ByVal name As String) As AiEndpoint
+        If mEndpoints Is Nothing Then Set mEndpoints = New Collection
+        ' Not `Dim endpoint As New AiEndpoint`: twinBASIC hoists `As New` to
+        ' the top of the procedure and makes one instance per CALL, so every
+        ' endpoint added this way would be the same object and a later add
+        ' would overwrite the earlier ones. Declared here, created explicitly
+        ' with Set, like Load and Save already do.
+        Dim endpoint As AiEndpoint
+        Set endpoint = New AiEndpoint
+        endpoint.Id = NewId()
+        endpoint.Name = name
+        mEndpoints.Add endpoint
+        mActiveId = endpoint.Id
+        Save
+        Set AddEndpoint = endpoint
+    End Function
+
+    ' Removes the endpoint at a position. Unlike RemoveEndpoint(id), this
+    ' cannot hit the wrong row when two rows share an id (old data): the
+    ' caller passes the exact row the user clicked.
+    Public Function RemoveEndpointAt(ByVal index As Long) As Boolean
+        If mEndpoints Is Nothing Then Exit Function
+        If index < 1 Or index > mEndpoints.Count Then Exit Function
+        If mEndpoints.Count <= 1 Then Exit Function
+        Dim removedId As String = mEndpoints(index).Id
+        mEndpoints.Remove index
+        If mActiveId = removedId Then
+            If mEndpoints.Count > 0 Then mActiveId = mEndpoints(1).Id
+        End If
+        Save
+        RemoveEndpointAt = True
+    End Function
+
+    ' Removes an endpoint. The last one is never removed: the add-in always
+    ' has an endpoint to talk to.
+    Public Function RemoveEndpoint(ByVal id As String) As Boolean
+        If mEndpoints Is Nothing Then Exit Function
+        If mEndpoints.Count <= 1 Then Exit Function
+        Dim i As Long
+        For i = 1 To mEndpoints.Count
+            If mEndpoints(i).Id = id Then
+                mEndpoints.Remove i
+                If mActiveId = id Then mActiveId = mEndpoints(1).Id
+                Save
+                RemoveEndpoint = True
+                Exit Function
+            End If
+        Next
+    End Function
+
+    ' A new id for an endpoint. A GUID is used when the system gives one;
+    ' when it does not, the clock and a counter give an id that is still
+    ' unique within the user's own settings. An id must never be empty: an
+    ' empty key makes the collection that holds the ids fail.
+    Private mIdCounter As Long
+
+    Private Function NewId() As String
+        Dim g As String = ""
+        On Error Resume Next
+        g = CreateGUID()
+        On Error GoTo 0
+        g = Replace(Replace(g, "{", ""), "}", "")
+        If Len(g) >= 8 Then
+            NewId = g
+        Else
+            mIdCounter = mIdCounter + 1
+            NewId = Format$(Now, "yyyymmddhhnnss") & "-" & CStr(mIdCounter)
+        End If
+    End Function
+
+End Module

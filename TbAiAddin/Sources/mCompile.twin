@@ -1,0 +1,720 @@
+' mCompile v0.2.56 -- asynchronous save + version-bound IDE live diagnostics.
+' BeginCheck never pumps messages or waits. The owner's AddinTimer calls Poll.
+' Save is the official project API; this module never builds or executes code.
+Option Explicit
+
+Public Class CompileCheckResult
+    Public Ok As Boolean
+    Public Errors As Long
+    Public Warnings As Long
+    Public Hints As Long
+    Public Infos As Long
+    Public Diagnostics As String
+    Public Failure As String
+    Public Signature As String
+    Public FirstFile As String
+    Public FirstLine As Long
+    Public FirstColumn As Long
+    Public SourcePath As String
+    Public SourceText As String
+End Class
+
+Public Module mCompile
+    Private Declare PtrSafe Function GetTickCount64 Lib "kernel32" () As LongLong
+    Private Declare PtrSafe Function GetFileAttributesW Lib "kernel32" (ByVal path As LongPtr) As Long
+    Private Const STABLE_MS As LongLong = 750
+    Private Const TIMEOUT_MS As LongLong = 30000
+    Private Const MAX_DIAGNOSTICS As Long = 30
+    Private Const MAX_DIAGNOSTIC_CHARS As Long = 16000
+    Private mRequestBox As HtmlElement
+    Private mProject As Project
+    Private mProjectPath As String
+    Private mRequestId As String
+    Private mEpoch As String
+    Private mLastFailure As String
+    Private mStarted As LongLong
+    Private mStableSince As LongLong
+    Private mLastRaw As String
+    Private mCrashBaseline As Long
+    Private mSequence As Long
+
+    ' expectedProject is CurrentProject.Path (disk); expectedFile is CodeEditor.Path.
+    ' The page must already have published its bridge readiness in requestBox.title.
+    ' Saves the project without asking the compiler for diagnostics. Used
+    ' when the automatic compile budget is spent: the work must not be lost
+    ' just because there is no budget left to verify it.
+    Public Function SaveOnly(ByVal host As Host, ByVal expectedProject As String) As Boolean
+        On Error GoTo Failed
+        If host Is Nothing Then Exit Function
+        If host.CurrentProject Is Nothing Then Exit Function
+        Dim projectPath As String = host.CurrentProject.Path
+        If Len(expectedProject) = 0 Then Exit Function
+        If DiskKey(projectPath) <> DiskKey(expectedProject) Then Exit Function
+        If Not IsSavedProject(projectPath) Then Exit Function
+        host.CurrentProject.Save
+        SaveOnly = True
+        Exit Function
+    Failed:
+    End Function
+
+    Public Function BeginCheck(ByVal host As Host, ByVal requestBox As HtmlElement, _
+                               ByVal expectedProject As String, ByVal expectedFile As String, _
+                               ByVal expectedText As String, _
+                               Optional ByVal expectedFormPath As String = "", _
+                               Optional ByVal expectedFormText As String = "") As Boolean
+        On Error GoTo Failed
+        Cancel
+        mLastFailure = ""
+        If host Is Nothing Then Err.Raise 5, , "there is no IDE host"
+        If host.CurrentProject Is Nothing Then Err.Raise 5, , "there is no open project"
+        If requestBox Is Nothing Then Err.Raise 5, , "the compiler request bridge is not available"
+        Dim projectPath As String
+        projectPath = host.CurrentProject.Path
+        If Len(expectedProject) = 0 Then Err.Raise 5, , "the expected project path is empty"
+        If DiskKey(projectPath) <> DiskKey(expectedProject) Then Err.Raise 5, , "the current project changed"
+        If Not IsSavedProject(projectPath) Then Err.Raise 5, , "save the project as a disk .twinproj before checking"
+        Dim sourcePath As String
+        sourcePath = mContext.ProjectSourcePath(host, expectedFile)
+        If Len(sourcePath) = 0 Then Err.Raise 5, , "the expected source is outside the current project"
+        If Len(expectedFormPath) > 0 Then
+            Dim formCompanion As String
+            If LCase$(Right$(expectedFormPath, 7)) <> ".tbform" Then Err.Raise 5, , "the expected form path is invalid"
+            formCompanion = mContext.ProjectSourcePath(host, Left$(expectedFormPath, Len(expectedFormPath) - 7) & ".twin")
+            If Len(formCompanion) = 0 Then Err.Raise 5, , "the expected form is outside this project"
+            If Len(expectedFormText) = 0 Then Err.Raise 5, , "the expected form snapshot is empty"
+        End If
+        Dim ready As JsonValue
+        Set ready = mJson.Parse(CStr(requestBox.Properties.title))
+        If ready Is Nothing Then Err.Raise 5, , "the compiler bridge is not ready"
+        Dim schema As Long, crashCount As Long, safe As Boolean
+        Dim readyProject As String, epoch As String, bridgeError As String
+        If Not ReadCount(ready, "schema", schema) Then Err.Raise 5, , "missing compiler bridge schema"
+        If schema <> 1 Then Err.Raise 5, , "unsupported compiler bridge schema"
+        If Not ReadText(ready, "epoch", epoch) Then Err.Raise 5, , "missing compiler bridge epoch"
+        If Len(epoch) = 0 Then Err.Raise 5, , "empty compiler bridge epoch"
+        If Not ReadText(ready, "project", readyProject) Then Err.Raise 5, , "missing compiler bridge project"
+        If DiskKey(readyProject) <> DiskKey(projectPath) Then Err.Raise 5, , "the compiler bridge belongs to another project"
+        If Not ReadText(ready, "error", bridgeError) Then Err.Raise 5, , "missing compiler bridge error state"
+        If Len(bridgeError) > 0 Then Err.Raise 5, , bridgeError
+        If Not ReadBool(ready, "safe", safe) Then Err.Raise 5, , "missing compiler Safe Mode state"
+        If safe Then Err.Raise 5, , "the twinBASIC compiler is in Safe Mode"
+        If Not ReadCount(ready, "crash", crashCount) Then Err.Raise 5, , "missing compiler crash baseline"
+        Set mProject = host.CurrentProject
+        Set mRequestBox = requestBox
+        mProjectPath = projectPath
+        mEpoch = epoch
+        mCrashBaseline = crashCount
+        mSequence = mSequence + 1
+        mStarted = GetTickCount64()
+        mRequestId = CStr(mStarted) & "-" & CStr(mSequence)
+        Dim body As String
+        body = "{" & mJson.NumberField("schema", 1) & "," & mJson.Field("id", mRequestId) & "," & _
+            mJson.Field("epoch", mEpoch) & "," & mJson.Field("project", projectPath) & "," & _
+            mJson.Field("expectedPath", sourcePath) & "," & mJson.Field("expectedText", expectedText) & "," & _
+            mJson.Field("expectedFormPath", expectedFormPath) & "," & mJson.Field("expectedFormText", expectedFormText) & "," & _
+            mJson.NumberField("crashBaseline", crashCount)
+        ' Publish before Save, then mark the returned Save call. A clean project
+        ' and acknowledged document version are still required on the page side.
+        requestBox.Properties.value = body & "," & mJson.BoolField("saveIssued", False) & "}"
+        mProject.Save
+        requestBox.Properties.value = body & "," & mJson.BoolField("saveIssued", True) & "}"
+        BeginCheck = True
+        Exit Function
+    Failed:
+        mLastFailure = "compile check could not start: " & Err.Description
+        Cancel
+    End Function
+
+    Public Function LastFailure() As String
+        LastFailure = mLastFailure
+    End Function
+
+    ' Nothing means waiting. Every returned object is terminal; Failure means
+    ' that compilation was not verified, regardless of the default error count.
+    Public Function Poll(ByVal host As Host, ByVal stateBox As HtmlElement) As CompileCheckResult
+        On Error GoTo Failed
+        If Len(mRequestId) = 0 Then Exit Function
+        If GetTickCount64() - mStarted >= TIMEOUT_MS Then
+            Set Poll = FailureResult("timeout: the current saved document did not receive complete diagnostics within 30 seconds")
+            Exit Function
+        End If
+        If host Is Nothing Then Err.Raise 5, , "the IDE host is no longer available"
+        If host.CurrentProject Is Nothing Then Err.Raise 5, , "the current project closed"
+        If Not host.CurrentProject Is mProject Then Err.Raise 5, , "the current project instance changed"
+        If DiskKey(host.CurrentProject.Path) <> DiskKey(mProjectPath) Then Err.Raise 5, , "the current project changed"
+        If stateBox Is Nothing Then Err.Raise 5, , "the compiler status bridge disappeared"
+        Dim raw As String
+        raw = CStr(stateBox.Properties.value)
+        If Len(raw) = 0 Then
+            mLastRaw = ""
+            mStableSince = 0
+            Exit Function
+        End If
+        Dim root As JsonValue
+        Set root = mJson.Parse(raw)
+        If root Is Nothing Then Err.Raise 5, , "the compiler bridge returned invalid JSON"
+        Dim requestId As String
+        If Not ReadText(root, "id", requestId) Then Err.Raise 5, , "missing compiler snapshot request id"
+        If requestId <> mRequestId Then
+            mLastRaw = ""
+            mStableSince = 0
+            Exit Function
+        End If
+        Dim schema As Long, epoch As String, projectPath As String, bridgeError As String
+        Dim safe As Boolean, fresh As Boolean, saved As Boolean, crashCount As Long
+        If Not ReadCount(root, "schema", schema) Then Err.Raise 5, , "missing compiler snapshot schema"
+        If schema <> 1 Then Err.Raise 5, , "unsupported compiler snapshot schema"
+        If Not ReadText(root, "epoch", epoch) Then Err.Raise 5, , "missing compiler snapshot epoch"
+        If epoch <> mEpoch Then Err.Raise 5, , "the compiler bridge restarted"
+        If Not ReadText(root, "project", projectPath) Then Err.Raise 5, , "missing compiler snapshot project"
+        If DiskKey(projectPath) <> DiskKey(mProjectPath) Then Err.Raise 5, , "the compiler snapshot project changed"
+        If Not ReadText(root, "error", bridgeError) Then Err.Raise 5, , "missing compiler snapshot error state"
+        If Len(bridgeError) > 0 Then Err.Raise 5, , bridgeError
+        If Not ReadBool(root, "safe", safe) Then Err.Raise 5, , "missing compiler Safe Mode state"
+        If safe Then Err.Raise 5, , "the twinBASIC compiler entered Safe Mode"
+        If Not ReadCount(root, "crash", crashCount) Then Err.Raise 5, , "missing compiler crash state"
+        If crashCount <> mCrashBaseline Then Err.Raise 5, , "the compiler crash history changed during this check"
+        If Not ReadBool(root, "fresh", fresh) Then Err.Raise 5, , "missing compiler diagnostic freshness"
+        If Not ReadBool(root, "saved", saved) Then Err.Raise 5, , "missing compiler save confirmation"
+        If Not fresh Then
+            mLastRaw = ""
+            mStableSince = 0
+            Exit Function
+        End If
+        If Not saved Then
+            mLastRaw = ""
+            mStableSince = 0
+            Exit Function
+        End If
+        Dim out As CompileCheckResult
+        Set out = New CompileCheckResult
+        If Not FillResult(root, out) Then Err.Raise 5, , "incomplete compiler counts or diagnostic rows"
+        Dim expectedErrors As JsonValue
+        Set expectedErrors = mJson.At(root, "e")
+        If expectedErrors Is Nothing Then Err.Raise 5, , "missing compiler error count"
+        If out.Errors <> CLng(expectedErrors.Num) Then Err.Raise 5, , "compiler result count was not preserved"
+        If out.Ok <> (out.Errors = 0) Then Err.Raise 5, , "inconsistent compiler success flag"
+        If raw <> mLastRaw Then
+            mLastRaw = raw
+            mStableSince = GetTickCount64()
+            Exit Function
+        End If
+        If GetTickCount64() - mStableSince < STABLE_MS Then Exit Function
+        Cancel
+        Set Poll = out
+        Exit Function
+    Failed:
+        Set Poll = FailureResult("compile check failed: " & Err.Description)
+    End Function
+
+    Public Sub Cancel()
+        On Error GoTo ReleaseState
+        If Not mRequestBox Is Nothing Then mRequestBox.Properties.value = ""
+    ReleaseState:
+        mRequestId = ""
+        mLastRaw = ""
+        mStableSince = 0
+        Set mRequestBox = Nothing
+        Set mProject = Nothing
+    End Sub
+
+    Private Function FailureResult(ByVal reason As String) As CompileCheckResult
+        Dim out As CompileCheckResult
+        Set out = New CompileCheckResult
+        out.Failure = reason
+        mLastFailure = reason
+        Cancel
+        Set FailureResult = out
+    End Function
+
+    Private Function DiskKey(ByVal path As String) As String
+        DiskKey = LCase$(Replace$(path, "/", "\"))
+    End Function
+
+    Private Function IsSavedProject(ByVal path As String) As Boolean
+        If LCase$(Right$(path, 9)) <> ".twinproj" Then Exit Function
+        If InStr(1, DiskKey(path), "\templates\", vbBinaryCompare) > 0 Then Exit Function
+        If InStr(1, DiskKey(path), "\samples\", vbBinaryCompare) > 0 Then Exit Function
+        If Len(path) < 12 Then Exit Function
+        If Mid$(path, 2, 2) <> ":\" Then
+            If Left$(path, 2) <> "\\" Then Exit Function
+        End If
+        Dim attrs As Long
+        attrs = GetFileAttributesW(StrPtr(path))
+        If attrs = -1 Then Exit Function
+        If (attrs And 16) <> 0 Then Exit Function
+        If (attrs And 1) <> 0 Then Exit Function
+        IsSavedProject = True
+    End Function
+
+    Private Function ReadText(ByVal root As JsonValue, ByVal key As String, ByRef value As String) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, key)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "string" Then Exit Function
+        value = node.Str
+        ReadText = True
+    End Function
+
+    Private Function ReadBool(ByVal root As JsonValue, ByVal key As String, ByRef value As Boolean) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, key)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "bool" Then Exit Function
+        value = node.Flag
+        ReadBool = True
+    End Function
+
+    Private Function ReadCount(ByVal root As JsonValue, ByVal key As String, ByRef value As Long) As Boolean
+        Dim node As JsonValue
+        Set node = mJson.At(root, key)
+        If node Is Nothing Then Exit Function
+        If node.Kind <> "number" Then Exit Function
+        If node.Num < 0 Or node.Num > 2147483647 Then Exit Function
+        If node.Num <> Fix(node.Num) Then Exit Function
+        value = CLng(node.Num)
+        ReadCount = True
+    End Function
+
+    Private Function FillResult(ByVal root As JsonValue, ByVal out As CompileCheckResult) As Boolean
+        ' Do not pass class fields as ByRef output arguments: the compiler can
+        ' pass a temporary without copying it back. Validate locals, then assign
+        ' every result field explicitly so a real error count cannot remain zero.
+        Dim errorCount As Long, warningCount As Long, hintCount As Long, infoCount As Long
+        Dim sourcePath As String, sourceText As String
+        If Not ReadCount(root, "e", errorCount) Then Exit Function
+        If Not ReadCount(root, "w", warningCount) Then Exit Function
+        If Not ReadCount(root, "h", hintCount) Then Exit Function
+        If Not ReadCount(root, "i", infoCount) Then Exit Function
+        If Not ReadText(root, "sourcePath", sourcePath) Then Exit Function
+        If Not ReadText(root, "sourceText", sourceText) Then Exit Function
+        out.Errors = errorCount
+        out.Warnings = warningCount
+        out.Hints = hintCount
+        out.Infos = infoCount
+        out.SourcePath = sourcePath
+        out.SourceText = sourceText
+        Dim version As Long, sequence As Long, omitted As Long
+        If Not ReadCount(root, "version", version) Then Exit Function
+        If Not ReadCount(root, "seq", sequence) Then Exit Function
+        If Not ReadCount(root, "omitted", omitted) Then Exit Function
+        Dim rows As JsonValue
+        Set rows = mJson.At(root, "rows")
+        If rows Is Nothing Then Exit Function
+        If rows.Kind <> "array" Then Exit Function
+        If rows.Items.Count > MAX_DIAGNOSTICS Then Exit Function
+        If out.Errors > 0 Then
+            If rows.Items.Count = 0 Then Exit Function
+        End If
+        Dim index As Long
+        For index = 1 To rows.Items.Count
+            Dim item As JsonValue
+            Set item = rows.Items(index)
+            If item Is Nothing Then Exit Function
+            If item.Kind <> "string" Then Exit Function
+            If Len(item.Str) = 0 Then Exit Function
+            If Len(out.Diagnostics) > 0 Then out.Diagnostics = out.Diagnostics & vbLf
+            out.Diagnostics = out.Diagnostics & item.Str
+            If Len(out.FirstFile) = 0 Then ReadPosition item.Str, out
+            If Len(out.Diagnostics) > MAX_DIAGNOSTIC_CHARS Then Exit Function
+        Next
+        If omitted > 0 Then
+            Dim note As String
+            note = vbLf & "(" & CStr(omitted) & " more diagnostics omitted)"
+            out.Diagnostics = Left$(out.Diagnostics, MAX_DIAGNOSTIC_CHARS - Len(note)) & note
+        End If
+        If out.Errors > 0 Then
+            If Len(out.FirstFile) = 0 Then Exit Function
+        End If
+        out.Ok = (out.Errors = 0)
+        out.Signature = CStr(out.Errors) & "|" & out.Diagnostics
+        FillResult = True
+    End Function
+
+    Private Function TryParseErrorPosition(ByVal row As String, ByRef errPath As String, ByRef errLine As Long, ByRef errCol As Long) As Boolean
+        If Left$(row, 8) <> "{ERROR} " Then Exit Function
+        Dim posStart As Long
+        posStart = InStr(9, row, " [", vbBinaryCompare)
+        Dim comma As Long, closeBracket As Long
+        Dim lineText As String, columnText As String
+        Do While posStart > 0
+            comma = InStr(posStart + 2, row, ",", vbBinaryCompare)
+            closeBracket = InStr(posStart + 2, row, "]: ", vbBinaryCompare)
+            If comma > posStart + 2 And closeBracket > comma + 1 Then
+                lineText = Mid$(row, posStart + 2, comma - posStart - 2)
+                columnText = Mid$(row, comma + 1, closeBracket - comma - 1)
+                If IsDigits(lineText) And IsDigits(columnText) Then
+                    errPath = Mid$(row, 9, posStart - 9)
+                    errLine = CLng(lineText)
+                    errCol = CLng(columnText)
+                    TryParseErrorPosition = True
+                    Exit Function
+                End If
+            End If
+            posStart = InStr(posStart + 2, row, " [", vbBinaryCompare)
+        Loop
+    End Function
+
+    ' Reads only ERROR positions, after the bridge has ordered errors first.
+    Private Sub ReadPosition(ByVal row As String, ByVal out As CompileCheckResult)
+        Dim errPath As String = "", errLine As Long = 0, errCol As Long = 0
+        If TryParseErrorPosition(row, errPath, errLine, errCol) Then
+            out.FirstFile = errPath
+            out.FirstLine = errLine
+            out.FirstColumn = errCol
+        End If
+    End Sub
+
+    Private Function IsDigits(ByVal text As String) As Boolean
+        If Len(text) = 0 Or Len(text) > 9 Then Exit Function
+        Dim index As Long
+        For index = 1 To Len(text)
+            Dim ch As String
+            ch = Mid$(text, index, 1)
+            If ch < "0" Or ch > "9" Then Exit Function
+        Next
+        IsDigits = True
+    End Function
+
+    ' Compare complete error sets without line/column coordinates. Retain
+    ' duplicate entries and the entire message, including the symbol name.
+    Public Function RepairDiagnosticSignature(ByVal result As CompileCheckResult) As String
+        If result Is Nothing Then Exit Function
+        RepairDiagnosticSignature = result.Signature
+        On Error GoTo Unavailable
+        If Len(result.Failure) <> 0 Or result.Errors < 1 Or result.Errors > MAX_DIAGNOSTICS Then Exit Function
+        If Len(result.Diagnostics) >= 15899 Then Exit Function
+        Dim keys(1 To MAX_DIAGNOSTICS) As String
+        Dim count As Long
+        Dim row As Variant
+        For Each row In Split(result.Diagnostics, vbLf)
+            If Left$(CStr(row), 8) = "{ERROR} " Then
+                Dim pos As Long, comma As Long, closeAt As Long
+                pos = InStr(9, CStr(row), " [", vbBinaryCompare)
+                Do While pos > 0
+                    comma = InStr(pos + 2, CStr(row), ",", vbBinaryCompare)
+                    closeAt = InStr(pos + 2, CStr(row), "]: ", vbBinaryCompare)
+                    If comma > pos + 2 And closeAt > comma + 1 Then
+                        If IsDigits(Mid$(CStr(row), pos + 2, comma - pos - 2)) And IsDigits(Mid$(CStr(row), comma + 1, closeAt - comma - 1)) Then Exit Do
+                    End If
+                    pos = InStr(pos + 2, CStr(row), " [", vbBinaryCompare)
+                Loop
+                If pos <= 9 Or count >= MAX_DIAGNOSTICS Then Exit Function
+                Dim message As String = Mid$(CStr(row), closeAt + 3)
+                If Left$(message, 2) <> "TB" Or Not IsDigits(Mid$(message, 3, 4)) Then Exit Function
+                Dim key As String = CStr(pos - 9) & ":" & Mid$(CStr(row), 9, pos - 9) & message
+                count = count + 1
+                Dim at As Long = count
+                Do While at > 1
+                    If StrComp(keys(at - 1), key, vbBinaryCompare) <= 0 Then Exit Do
+                    keys(at) = keys(at - 1)
+                    at = at - 1
+                Loop
+                keys(at) = key
+            ElseIf Left$(CStr(row), 10) <> "{WARNING} " And Left$(CStr(row), 7) <> "{HINT} " And Left$(CStr(row), 7) <> "{INFO} " Then
+                Exit Function
+            End If
+        Next
+        If count <> result.Errors Then Exit Function
+        Dim normalized As String = "repair-v1|"
+        Dim i As Long
+        For i = 1 To count
+            normalized = normalized & CStr(Len(keys(i))) & ":" & keys(i)
+        Next
+        RepairDiagnosticSignature = normalized
+    Unavailable:
+    End Function
+
+    Private Function FormatSnippetBlock(ByVal sourceText As String, ByVal displayPath As String, _
+                                        ByVal errLine As Long, ByVal errCol As Long, _
+                                        ByVal radius As Long) As String
+        If Len(sourceText) = 0 Or errLine < 1 Then Exit Function
+        Dim flat As String = Replace$(Replace$(sourceText, vbCrLf, vbLf), vbCr, vbLf)
+        Dim srcLines() As String = Split(flat, vbLf)
+        Dim lineCount As Long = UBound(srcLines) + 1
+        If errLine > lineCount Then Exit Function
+        Dim lo As Long = errLine - radius
+        If lo < 1 Then lo = 1
+        Dim hi As Long = errLine + radius
+        If hi > lineCount Then hi = lineCount
+        Dim block As String = "Source context around " & displayPath & ":" & CStr(errLine) & " (col " & CStr(errCol) & "):"
+        Dim ln As Long
+        For ln = lo To hi
+            block = block & vbLf & IIf(ln = errLine, ">> ", "   ") & CStr(ln) & ": " & srcLines(ln - 1)
+        Next
+        FormatSnippetBlock = block
+    End Function
+
+    Private Function ErrorContextSnippets(ByVal r As CompileCheckResult) As String
+        If r Is Nothing Then Exit Function
+        If r.Ok Or Len(r.SourceText) = 0 Or Len(r.Diagnostics) = 0 Or Len(r.SourcePath) = 0 Then Exit Function
+        Dim expectedKey As String = LCase$(mContext.VirtualPath(r.SourcePath))
+        Dim seenLines(1 To 3) As Long
+        Dim seenCount As Long = 0
+        Dim out As String = ""
+        Dim diagRow As Variant
+        For Each diagRow In Split(r.Diagnostics, vbLf)
+            Dim errPath As String = "", errLine As Long = 0, errCol As Long = 0
+            If TryParseErrorPosition(CStr(diagRow), errPath, errLine, errCol) Then
+                If LCase$(mContext.VirtualPath(errPath)) = expectedKey Then
+                    Dim alreadyShown As Boolean = False
+                    Dim k As Long
+                    For k = 1 To seenCount
+                        If seenLines(k) = errLine Then alreadyShown = True
+                    Next
+                    If Not alreadyShown Then
+                        Dim block As String = FormatSnippetBlock(r.SourceText, r.SourcePath, errLine, errCol, 6)
+                        If Len(block) > 0 Then
+                            seenCount = seenCount + 1
+                            seenLines(seenCount) = errLine
+                            If Len(out) + Len(block) + 2 > 3500 Then Exit For
+                            If Len(out) > 0 Then out = out & vbLf & vbLf
+                            out = out & block
+                            If seenCount >= 3 Then Exit For
+                        End If
+                    End If
+                End If
+            End If
+        Next
+        ErrorContextSnippets = out
+    End Function
+
+    Private Function LiveErrorSnippets(ByVal host As Host, ByVal diagText As String) As String
+        If host Is Nothing Or Len(diagText) = 0 Then Exit Function
+        Dim seenKeys(1 To 3) As String
+        Dim seenCount As Long = 0
+        Dim out As String = ""
+        Dim diagRow As Variant
+        For Each diagRow In Split(diagText, vbLf)
+            Dim errPath As String = "", errLine As Long = 0, errCol As Long = 0
+            If TryParseErrorPosition(CStr(diagRow), errPath, errLine, errCol) Then
+                Dim resolved As String = mContext.ProjectSourcePath(host, errPath)
+                If Len(resolved) > 0 Then
+                    Dim key As String = LCase$(resolved) & "|" & CStr(errLine)
+                    Dim dup As Boolean = False
+                    Dim k As Long
+                    For k = 1 To seenCount
+                        If seenKeys(k) = key Then dup = True
+                    Next
+                    If Not dup Then
+                        Dim srcText As String = mContext.ReadProjectSourceText(host, resolved)
+                        Dim block As String = FormatSnippetBlock(srcText, resolved, errLine, errCol, 5)
+                        If Len(block) > 0 Then
+                            seenCount = seenCount + 1
+                            seenKeys(seenCount) = key
+                            If Len(out) + Len(block) + 2 > 3000 Then Exit For
+                            If Len(out) > 0 Then out = out & vbLf & vbLf
+                            out = out & block
+                            If seenCount >= 3 Then Exit For
+                        End If
+                    End If
+                End If
+            End If
+        Next
+        LiveErrorSnippets = out
+    End Function
+
+    Public Function ReadLiveDiagnostics(ByVal host As Host, ByVal stateBox As HtmlElement) As String
+        On Error GoTo Failed
+        If host Is Nothing Then
+            ReadLiveDiagnostics = "error: IDE host is unavailable"
+            Exit Function
+        End If
+        If host.CurrentProject Is Nothing Then
+            ReadLiveDiagnostics = "error: no open project"
+            Exit Function
+        End If
+        If stateBox Is Nothing Then
+            ReadLiveDiagnostics = "error: compiler diagnostics bridge is not ready"
+            Exit Function
+        End If
+        Dim raw As String = CStr(stateBox.Properties.title)
+        If Len(raw) = 0 Then
+            ReadLiveDiagnostics = "error: live diagnostics are not initialized yet"
+            Exit Function
+        End If
+        Dim root As JsonValue = mJson.Parse(raw)
+        If root Is Nothing Then
+            ReadLiveDiagnostics = "error: live diagnostics snapshot was not valid JSON"
+            Exit Function
+        End If
+        Dim schema As Long, crashCount As Long, safe As Boolean
+        Dim projectPath As String, bridgeError As String
+        If Not ReadCount(root, "schema", schema) Then
+            ReadLiveDiagnostics = "error: live diagnostics missing schema"
+            Exit Function
+        End If
+        If schema <> 1 Then
+            ReadLiveDiagnostics = "error: unsupported live diagnostics schema"
+            Exit Function
+        End If
+        If Not ReadText(root, "project", projectPath) Then
+            ReadLiveDiagnostics = "error: live diagnostics missing project path"
+            Exit Function
+        End If
+        If DiskKey(projectPath) <> DiskKey(host.CurrentProject.Path) Then
+            ReadLiveDiagnostics = "error: live diagnostics snapshot belongs to another project"
+            Exit Function
+        End If
+        If Not ReadBool(root, "safe", safe) Then
+            ReadLiveDiagnostics = "error: live diagnostics missing Safe Mode state"
+            Exit Function
+        End If
+        If safe Then
+            ReadLiveDiagnostics = "error: the twinBASIC compiler is in Safe Mode (no compilation)"
+            Exit Function
+        End If
+        If Not ReadText(root, "error", bridgeError) Then
+            ReadLiveDiagnostics = "error: live diagnostics missing error state"
+            Exit Function
+        End If
+        If Len(bridgeError) > 0 Then
+            ReadLiveDiagnostics = "error: " & bridgeError
+            Exit Function
+        End If
+        Dim eCount As Long, wCount As Long, hCount As Long, iCount As Long, omitted As Long
+        If Not ReadCount(root, "e", eCount) Or Not ReadCount(root, "w", wCount) Or _
+           Not ReadCount(root, "h", hCount) Or Not ReadCount(root, "i", iCount) Or _
+           Not ReadCount(root, "omitted", omitted) Then
+            ReadLiveDiagnostics = "error: incomplete live diagnostic counts"
+            Exit Function
+        End If
+        If eCount = 0 And wCount = 0 Then
+            ReadLiveDiagnostics = "ok: 0 errors, 0 warnings" & IIf(hCount > 0, "; hints=" & CStr(hCount), "")
+            Exit Function
+        End If
+        Dim rows As JsonValue = mJson.At(root, "rows")
+        Dim diagText As String = ""
+        If Not rows Is Nothing Then
+            If rows.Kind = "array" Then
+                Dim item As JsonValue
+                For Each item In rows.Items
+                    If Not item Is Nothing Then
+                        If item.Kind = "string" And Len(item.Str) > 0 Then
+                            If Len(diagText) > 0 Then diagText = diagText & vbLf
+                            diagText = diagText & item.Str
+                        End If
+                    End If
+                Next
+            End If
+        End If
+        Dim out As String = "diagnostics: errors=" & CStr(eCount) & ", warnings=" & CStr(wCount)
+        If hCount > 0 Then out = out & ", hints=" & CStr(hCount)
+        If Len(diagText) > 0 Then out = out & vbLf & diagText
+        If omitted > 0 Then out = out & vbLf & "(" & CStr(omitted) & " more diagnostics omitted)"
+        Dim snippets As String = LiveErrorSnippets(host, diagText)
+        If Len(snippets) > 0 Then out = out & vbLf & vbLf & snippets
+        ReadLiveDiagnostics = out
+        Exit Function
+    Failed:
+        ReadLiveDiagnostics = "error: failed to read live diagnostics: " & Err.Description
+    End Function
+
+    Public Function ResultForModel(ByVal r As CompileCheckResult) As String
+        If r Is Nothing Then
+            ResultForModel = "compile check failed: no result"
+            Exit Function
+        End If
+        If Len(r.Failure) > 0 Then
+            ResultForModel = "compile check failed: " & r.Failure
+            Exit Function
+        End If
+        If r.Ok Then
+            ResultForModel = "ok: project saved and compiled with 0 errors"
+            If r.Warnings > 0 Then ResultForModel = ResultForModel & "; warnings=" & CStr(r.Warnings)
+            If r.Hints > 0 Then ResultForModel = ResultForModel & "; hints=" & CStr(r.Hints)
+            Exit Function
+        End If
+        Dim snippets As String = ErrorContextSnippets(r)
+        ResultForModel = "compile failed: errors=" & CStr(r.Errors) & _
+            ", warnings=" & CStr(r.Warnings) & vbLf & r.Diagnostics
+        If Len(snippets) > 0 Then
+            ResultForModel = ResultForModel & vbLf & vbLf & snippets
+        End If
+        If Len(r.SourcePath) > 0 Then
+            ResultForModel = ResultForModel & vbLf & _
+                r.SourcePath & " is already synced in memory for direct edits without calling read_file again; for errors in another file, call read_file with that exact path."
+        Else
+            ResultForModel = ResultForModel & vbLf & _
+                "Read the named project file, make the smallest exact fix, then compile again."
+        End If
+    End Function
+
+    ' Insert inside the pane IIFE, after its root variable has been initialized.
+    Public Function BridgeScript() As String
+        Dim js As String
+        js = " (function compileBridge() {" & vbLf
+        js = js & "  if (root.__tbaiCompileDispose) root.__tbaiCompileDispose();" & vbLf
+        js = js & "  var epoch=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2), records=new Map(), seq=0, active=null, fault='', timer=0, lastLiveKey='';" & vbLf
+        js = js & "  var socket=null, original=null, wrapper=null, dead=false;" & vbLf
+        js = js & "  var key=function(p){return String(p).replace(/\\/g,'/').replace(/^twinbasic:/i,'').toLowerCase();};" & vbLf
+        js = js & "  var uint=function(v){return Number.isSafeInteger(v)&&v>=0&&v<=2147483647;};" & vbLf
+        ' Only the observed formatter change is accepted: horizontal space
+        ' immediately before a code ')' may disappear. All other bytes, token
+        ' boundaries, literals, comments and line structure stay unchanged.
+        js = js & "  var closeSpacing=function(text){var lines=String(text).replace(/\r\n/g,'\n').split('\n'),out=[];for(var l=0;l<lines.length;l++){var s=lines[l],r='',i=0;while(i<s.length){var c=s.charAt(i),start=i,m;if(c===String.fromCharCode(39)){r+=s.slice(i);break;}if(c===String.fromCharCode(34)){i++;var closed=false;while(i<s.length){if(s.charCodeAt(i)===34){if(s.charCodeAt(i+1)===34){i+=2;continue;}i++;closed=true;break;}i++;}if(!closed)return null;r+=s.slice(start,i);continue;}if(c==='['){var end=s.indexOf(']',i+1);if(end<0)return null;r+=s.slice(i,end+1);i=end+1;continue;}if(c==='#'||s.slice(i,i+2)==='/*'||s.slice(i,i+2)==='*/'||s.slice(i,i+2)==='//')return null;m=/^[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*/.exec(s.slice(i));if(m){r+=m[0];i+=m[0].length;if(m[0].toLowerCase()==='rem'){r+=s.slice(i);break;}continue;}if(c===')')r=r.replace(/[ \t]+$/,'');r+=c;i++;}out.push(r);}return out.join('\n');};" & vbLf
+        js = js & "  var sameSource=function(a,b){if(a===b)return true;var x=closeSpacing(a),y=closeSpacing(b);return x!==null&&y!==null&&x===y;};" & vbLf
+        js = js & "  var need=function(ok,msg){if(!ok)throw new Error(msg);};" & vbLf
+        js = js & "  var canonicalForm=function(value){var walk=function(x){if(Array.isArray(x))return x.map(walk);if(x&&typeof x==='object'){var out={};Object.keys(x).sort().forEach(function(k){if(k!=='__lastUpdateMarker')out[k]=/^(?:Picture|DisabledPicture|DownPicture|MouseIcon|DragIcon|Icon|Palette)$/.test(k)&&(x[k]===''||Array.isArray(x[k])&&x[k].length===0)?'':walk(x[k]);});return out;}return x;};return JSON.stringify(walk(value));};" & vbLf
+        js = js & "  var crashCount=function(){need(typeof debugConsoleContent!=='undefined'&&debugConsoleContent&&Array.isArray(debugConsoleContent.dataNodes),'missing compiler crash history');return debugConsoleContent.dataNodes.filter(function(x){return String(x).indexOf('NATIVE EXCEPTION')>=0;}).length;};" & vbLf
+        js = js & "  var safeMode=function(){need(typeof buildConfigSelector!=='undefined'&&buildConfigSelector&&typeof buildConfigSelector.value==='string','missing compiler Safe Mode state');return buildConfigSelector.value==='nocompile';};" & vbLf
+        js = js & "  var projectPath=function(){need(typeof projectFilePath==='string'&&projectFilePath.length>0,'missing saved project path');return projectFilePath;};" & vbLf
+        js = js & "  var compileId=function(){need(typeof latestCompileId==='string'||typeof latestCompileId==='number','missing compile generation');need(String(latestCompileId)!=='-1','compiler has not started');return String(latestCompileId);};" & vbLf
+        js = js & "  var dispose=function(){if(dead)return;dead=true;if(timer)clearInterval(timer);if(socket&&socket.event_textDocument_publishDiagnostics===wrapper)socket.event_textDocument_publishDiagnostics=original;if(root.__tbaiCompileDispose===dispose)delete root.__tbaiCompileDispose;};" & vbLf
+        js = js & "  root.__tbaiCompileDispose=dispose;" & vbLf
+        js = js & "  var hook=function(){" & vbLf
+        js = js & "   need(typeof lspSocket!=='undefined'&&lspSocket&&typeof lspSocket.event_textDocument_publishDiagnostics==='function','missing diagnostics event bridge');" & vbLf
+        js = js & "   if(socket===lspSocket){need(socket.event_textDocument_publishDiagnostics===wrapper,'diagnostics event hook was replaced');return;}" & vbLf
+        js = js & "   need(!socket,'compiler connection changed');socket=lspSocket;original=socket.event_textDocument_publishDiagnostics;" & vbLf
+        js = js & "   wrapper=function(e){var result;try{result=original.apply(this,arguments);" & vbLf
+        js = js & "    var p=e&&e.params;need(p&&typeof p.uri==='string'&&uint(p.docVersion)&&Array.isArray(p.diagnostics),'invalid diagnostics event');" & vbLf
+        js = js & "    ['errorCount','warningCount','hintCount','infoCount'].forEach(function(k){need(uint(p[k]),'invalid diagnostic '+k);});" & vbLf
+        js = js & "    var n=fs.tree.resolvePath(p.uri);if(n&&(p.docVersion===0||n.ideVersionId===0||p.docVersion===n.ideVersionId)){records.set(key(p.uri),{node:n,version:p.docVersion,nodeVersion:n.ideVersionId,compile:compileId(),seq:++seq,counts:[p.errorCount,p.warningCount,p.hintCount,p.infoCount],diagnostics:JSON.stringify(p.diagnostics)});}" & vbLf
+        js = js & "   }catch(ex){fault='diagnostics bridge: '+String(ex.message||ex);}return result;};socket.event_textDocument_publishDiagnostics=wrapper;" & vbLf
+        js = js & "  };" & vbLf
+        js = js & "  var snapshot=function(){" & vbLf
+        js = js & "   need(typeof fs!=='undefined'&&fs.tree&&fs.tree.rootFolder,'missing IDE filesystem');var f=fs.tree.rootFolder;" & vbLf
+        js = js & "   var counts=[f.cachedDiagnostics_childErrorCount,f.cachedDiagnostics_childWarningCount,f.cachedDiagnostics_childHintCount,f.cachedDiagnostics_childInfoCount];counts.forEach(function(v){need(uint(v),'missing global diagnostic count');});" & vbLf
+        js = js & "   need(typeof problemsPanel!=='undefined'&&problemsPanel&&problemsPanel.tree&&problemsPanel.tree.view&&problemsPanel.tree.view.data,'missing Problems state');" & vbLf
+        js = js & "   var d=problemsPanel.tree.view.data, old=[d.hideGroup1,d.hideGroup2,d.hideGroup3,d.hideGroup4], rows=[], seen=new Set(), totals=[0,0,0,0];" & vbLf
+        js = js & "   try {d.hideGroup1=d.hideGroup2=d.hideGroup3=d.hideGroup4=false;var i=1;while(true){i=d.getNextVisibleNode2(i,false,true);if(!i)break;need(!seen.has(i),'Problems traversal repeated a node');seen.add(i);var n=d.generateNodeInfo(i);need(n,'missing Problems node');if(n.getCustomData(PROBLEMSPANEL_CUSTOMPROPERTY_TYPE)!==PROBLEMSPANEL_CUSTOMPROPERTY_TYPE1_DIAGNOSTIC)continue;" & vbLf
+        js = js & "    var sev=n.getCustomData(PROBLEMSPANEL_CUSTOMPROPERTY_TYPE1_DIAGNOSTIC_SEVERITY), line=n.getCustomData(PROBLEMSPANEL_CUSTOMPROPERTY_TYPE1_DIAGNOSTIC_LINENUM), col=n.getCustomData(PROBLEMSPANEL_CUSTOMPROPERTY_TYPE1_DIAGNOSTIC_CHARNUM), parent=n.getParentNodeInfo();" & vbLf
+        js = js & "    need(uint(line)&&uint(col)&&[1,2,3,4].indexOf(sev)>=0&&parent,'invalid Problems position');var path=parent.getCustomData(PROBLEMSPANEL_CUSTOMPROPERTY_TYPE0_FILEHEADER_URL);need(typeof path==='string'&&path.length>0,'missing Problems file');" & vbLf
+        js = js & "    var text=n.getCaption();need(typeof text==='string','missing diagnostic text');text=text.replace(/<\/?span>/g,'');var label=['','ERROR','WARNING','INFO','HINT'][sev];totals[sev===1?0:sev===2?1:sev===4?2:3]++;rows.push({severity:sev,text:'{'+label+'} '+path+' ['+(line+1)+','+(col+1)+']: '+text});" & vbLf
+        js = js & "   }} finally {d.hideGroup1=old[0];d.hideGroup2=old[1];d.hideGroup3=old[2];d.hideGroup4=old[3];}" & vbLf
+        js = js & "   need(totals.every(function(v,i){return v===counts[i];}),'Problems rows do not match global diagnostic counts');" & vbLf
+        js = js & "   rows.sort(function(a,b){return a.severity-b.severity;});var limited=[],chars=0;for(var j=0;j<rows.length&&j<30;j++){var text=rows[j].text.slice(0,15900-chars);if(!text)break;limited.push(text);chars+=text.length+1;if(chars>=15900)break;}" & vbLf
+        js = js & "   return {e:counts[0],w:counts[1],h:counts[2],i:counts[3],rows:limited,omitted:rows.length-limited.length};" & vbLf
+        js = js & "  };" & vbLf
+        js = js & "  var tick=function(){" & vbLf
+        js = js & "   if(dead)return;var owner=root.host||root;if(owner.isConnected===false){dispose();return;}var request=root.querySelector('#tbaiCompileRequest'), target=root.querySelector('#tbaiCompileState');if(!request||!target){dispose();return;}" & vbLf
+        js = js & "   var readiness={schema:1,epoch:epoch,project:'',safe:false,crash:0,error:''};" & vbLf
+        js = js & "   try {hook();readiness.project=projectPath();readiness.safe=safeMode();readiness.crash=crashCount();if(fault)throw new Error(fault);}catch(ex){readiness.error=String(ex.message||ex);}request.title=JSON.stringify(readiness);" & vbLf
+        js = js & "   if(!readiness.error && !readiness.safe){try{var lf=fs.tree.rootFolder;var liveKey=compileId()+'|'+lf.cachedDiagnostics_childErrorCount+'|'+lf.cachedDiagnostics_childWarningCount+'|'+lf.cachedDiagnostics_childHintCount+'|'+lf.cachedDiagnostics_childInfoCount;if(liveKey!==lastLiveKey||!target.title){var lsnap=snapshot();target.title=JSON.stringify(Object.assign({schema:1,epoch:epoch,project:readiness.project,safe:false,crash:readiness.crash,error:''},lsnap));lastLiveKey=liveKey;}}catch(lex){lastLiveKey='';target.title=JSON.stringify({schema:1,epoch:epoch,project:readiness.project,safe:readiness.safe,crash:readiness.crash,error:String(lex.message||lex)});}}else{lastLiveKey='';target.title=JSON.stringify({schema:1,epoch:epoch,project:readiness.project,safe:readiness.safe,crash:readiness.crash,error:readiness.error});}" & vbLf
+        js = js & "   if(!request.value){active=null;records.__tbaiIdleKey='';records.__tbaiIdleSince=0;target.value='';return;}" & vbLf
+        js = js & "   var q;try{q=JSON.parse(request.value);need(q&&typeof q==='object'&&!Array.isArray(q),'invalid request object');}catch(ex){target.value=JSON.stringify({schema:1,id:'',epoch:epoch,project:readiness.project,error:'invalid compile request JSON'});return;}" & vbLf
+        js = js & "   var s={schema:1,id:q.id,epoch:epoch,project:readiness.project,safe:readiness.safe,crash:readiness.crash,error:readiness.error,fresh:false,saved:false};" & vbLf
+        js = js & "   try {need(!s.error,s.error);need(q.schema===1&&typeof q.id==='string'&&q.id.length>0&&q.epoch===epoch,'invalid compile request identity');need(typeof q.project==='string'&&key(q.project)===key(readiness.project),'current project changed');" & vbLf
+        js = js & "    need(typeof q.expectedPath==='string'&&q.expectedPath.length>0&&typeof q.expectedText==='string'&&typeof q.saveIssued==='boolean'&&uint(q.crashBaseline),'incomplete compile request');need(!s.safe,'compiler entered Safe Mode');need(s.crash===q.crashBaseline,'compiler crash history changed');" & vbLf
+        js = js & "    var n=fs.tree.resolvePath('twinbasic:'+q.expectedPath);need(n&&uint(n.ideVersionId),'expected source is no longer available');var ed=n.openEditorNode;need(ed&&ed.monacoModelInstance&&typeof ed.monacoModelInstance.getValue==='function','expected editor closed');" & vbLf
+        js = js & "    var actualText=ed.monacoModelInstance.getValue();need(sameSource(actualText,q.expectedText),'source changed after the tool write');if(!active||active.id!==q.id)active={id:q.id,node:n,version:n.ideVersionId,text:actualText};if(active.version!==n.ideVersionId){need(sameSource(actualText,active.text),'document changed during compile check');active.version=n.ideVersionId;active.text=actualText;}need(active.node===n&&actualText===active.text,'document changed during compile check');" & vbLf
+        js = js & "    var formClean=true;if(q.expectedFormPath){need(typeof q.expectedFormText==='string'&&q.expectedFormText.length>0,'missing expected form snapshot');var nativeSource=key(n.getFullPath()), sourceIndex=nativeSource.indexOf('/sources/');need(sourceIndex>0,'missing current project Sources root');var sourcePrefix=nativeSource.slice(0,sourceIndex+9);need(key(q.expectedFormPath).indexOf(sourcePrefix)===0&&/\.tbform$/i.test(q.expectedFormPath)&&q.expectedFormPath.indexOf('..')<0,'the expected form path is outside this project');var fn=fs.tree.resolvePath('twinbasic:'+q.expectedFormPath), fe=fn&&fn.openEditorNode, fg=fe&&fe.domContainer&&fe.domContainer.globalVars;need(fn&&fe&&fg&&fg.state&&fg.state.item&&Array.isArray(fg.state.item.form),'the expected form designer closed');need(!fn.readOnly&&fe.fileHandler===fileHandler_tbform,'the native form became read-only or changed editor');var wanted=canonicalForm(JSON.parse(q.expectedFormText));need(canonicalForm(fg.state.item.form)===wanted&&canonicalForm(serializeForm(fg))===wanted,'the form changed after adding the control');if(!active.formNode){active.formNode=fn;active.formEditor=fe;active.formVersion=fn.ideVersionId;active.formRoot=fs.tree.rootFolder;}need(active.formNode===fn&&active.formEditor===fe&&active.formVersion===fn.ideVersionId&&active.formRoot===fs.tree.rootFolder,'the form version or instance changed during compile check');formClean=fg.isDirty===false&&fn.lastSaved_ideVersionId===fn.ideVersionId&&!fg.pendingChangesCount&&!fg.outstandingSerializationRequests;}" & vbLf
+        js = js & "    need(typeof projectIsDirty==='boolean','missing project save state');var pending=false;fs.tree.rootFolder.enumerateContent(true,function(f){if(f.pendingChangeConfirmation||f.queuedChange)pending=true;return true;});" & vbLf
+        js = js & "    if(typeof g_SessionFilesystemTransactions!=='undefined'&&g_SessionFilesystemTransactions){var tx=g_SessionFilesystemTransactions;if((typeof tx.size==='number'&&tx.size>0)||(typeof tx.length==='number'&&tx.length>0))pending=true;}" & vbLf
+        js = js & "    var status=document.getElementById('compilerStatusOuter');if(!status&&typeof compilerStatusOuter!=='undefined')status=compilerStatusOuter;need(status&&status.classList,'missing compiler connection state');var servicesOk=status.classList.contains('servicesOK');" & vbLf
+        js = js & "    var pb=document.getElementById('statusProgressBar');if(!pb&&typeof statusProgressBar!=='undefined')pb=statusProgressBar;var progressIdle=!pb||!pb.style||pb.style.display==='none';" & vbLf
+        js = js & "    var generation=compileId(), complete=true, sources=0;fs.tree.rootFolder.enumerateContent(true,function(f){if(f.isFolder)return f.specialItemId===1||f.specialItemId===7?-2:true;if(!/\.(twin|bas|cls)$/i.test(String(f.name)))return true;sources++;var r=records.get(key(f.getFullPath()));var rOk=!!(r&&r.node===f&&(r.version===f.ideVersionId||r.version===0||f.ideVersionId===0)&&r.nodeVersion===f.ideVersionId);if(!rOk||r.compile!==generation)complete=false;return true;});" & vbLf
+        js = js & "    var rec=records.get(key(q.expectedPath));var recOk=!!(rec&&rec.node===n&&(rec.version===n.ideVersionId||rec.version===0||n.ideVersionId===0)&&rec.nodeVersion===n.ideVersionId&&rec.diagnostics===JSON.stringify(n.cachedDiagnostics));" & vbLf
+        js = js & "    s.saved=q.saveIssued&&projectIsDirty===false&&!pending&&formClean;" & vbLf
+        js = js & "    var directFresh=!!(sources>0&&complete&&recOk&&rec.compile===generation&&!pending&&servicesOk);" & vbLf
+        js = js & "    if(s.saved&&servicesOk&&progressIdle&&!pending&&sources>0){var idleKey=String(q.id)+':'+String(generation)+':'+String(seq)+':'+String(n.ideVersionId)+':'+String((n.cachedDiagnostics&&n.cachedDiagnostics.length)||0);if(records.__tbaiIdleKey!==idleKey){records.__tbaiIdleKey=idleKey;records.__tbaiIdleSince=Date.now();}}else{records.__tbaiIdleKey='';records.__tbaiIdleSince=0;}" & vbLf
+        js = js & "    var settledFresh=!!(records.__tbaiIdleSince>0&&(Date.now()-records.__tbaiIdleSince)>=900&&s.saved&&servicesOk&&progressIdle&&!pending&&sources>0);" & vbLf
+        js = js & "    s.fresh=directFresh||settledFresh;" & vbLf
+        js = js & "    if(s.fresh){s.compile=generation;if(s.saved)Object.assign(s,snapshot(),{version:n.ideVersionId,seq:seq,sourcePath:q.expectedPath,sourceText:actualText});}" & vbLf
+        js = js & "   }catch(ex){s.error='compiler bridge: '+String(ex.message||ex);}target.value=JSON.stringify(s);" & vbLf
+        js = js & "  };" & vbLf
+        js = js & "  timer=setInterval(tick,100);tick();" & vbLf
+        js = js & " })();" & vbLf
+        BridgeScript = js
+    End Function
+End Module

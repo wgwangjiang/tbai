@@ -1,0 +1,709 @@
+' mHistoryStore -- the local store for past conversations.
+'
+' The whole history lives in one JSON Lines file beside TbAi.ini
+' (%APPDATA%\twinBASIC\): one complete conversation per line,
+'   {"q":"the question","a":"the answer","images":[{"file":"<guid>.dataurl"}]}
+' The images array is optional for legacy records. Validated PNG/JPEG data
+' URLs live in the fixed sibling TbAiHistory.attachments folder, not JSONL.
+' JSON Lines rather than a single array, because every turn is appended to
+' the file and never rewritten: appending is O(one turn), so the cost does
+' not grow with how many conversations are kept, and one damaged line costs
+' only that line.
+'
+' The add-in keeps only the question index in memory (one short string per
+' conversation); the full text of a turn is read from the file when it is
+' replayed. That keeps memory bounded no matter how long the history gets.
+
+' A complete conversation, as stored in one line of the file.
+' One turn inside a chat topic: the question, its answer, the images that
+' went with the question, and its text attachment. A standalone object (not
+' reused as HistoryEntry) because a topic holds a whole ordered list of
+' these, while HistoryEntry itself is the topic as a whole.
+Public Class HistoryTurn
+    Public Q As String
+    Public A As String
+    Public Images As Collection
+    Public AttachmentText As String
+End Class
+
+' A complete chat topic, as stored in one line of the file -- or, when
+' Session is non-empty, the FIRST of a run of lines sharing that same
+' session id, which together are one whole topic (see mHistoryStore's
+' header comment and NewSessionId). Q/A/Images/AttachmentText below always
+' mirror the FIRST turn (the question LoadIndex uses as the topic's label);
+' Turns holds every turn of the topic in order, including that first one,
+' for a replay that wants the whole conversation, not just its opening line.
+Public Class HistoryEntry
+    Public Seq As Long
+    Public Session As String
+    Public Q As String
+    Public A As String
+    Public Images As Collection
+    Public AttachmentText As String
+    Public AttachmentWarning As String
+    Public Turns As Collection
+End Class
+
+Public Module mHistoryStore
+
+    Private Const TAG As String = "history"
+    Private Const MAX_IMAGES As Long = 8
+    Private Const MAX_TOTAL_IMAGE_BYTES As Long = 33554432
+    Private Const MAX_DATA_URL_BYTES As Long = 5592440
+    Private Const MAX_ATTACHMENT_TEXT_CHARS As Long = 512000
+    Private Const ATTR_DIRECTORY As Long = &H10&
+    Private Const ATTR_REPARSE_POINT As Long = &H400&
+    Private mLastWarning As String
+    Private Declare PtrSafe Function HistoryAttributes Lib "kernel32" Alias "GetFileAttributesW" (ByVal path As LongPtr) As Long
+    Private Declare PtrSafe Function HistoryCopyFile Lib "kernel32" Alias "CopyFileW" (ByVal lpExistingFileName As LongPtr, ByVal lpNewFileName As LongPtr, ByVal bFailIfExists As Long) As Long
+    Private Declare PtrSafe Function HistoryGuid Lib "ole32" Alias "CoCreateGuid" (ByVal guid As LongPtr) As Long
+
+    Public Function LastWarning() As String
+        LastWarning = mLastWarning
+    End Function
+
+    Private Sub Warn(ByRef warning As String, ByVal message As String)
+        If Len(message) = 0 Then Exit Sub
+        If Len(warning) > 0 Then warning = warning & " "
+        warning = warning & message
+    End Sub
+
+    ' Sidecars inherit their parent directory's permissions; this is not a
+    ' private ACL store. Reject reparse points conservatively. These checks
+    ' do not claim protection against a hostile same-user concurrent rename.
+    Private Sub CheckAncestors(ByVal path As String)
+        Dim currentPath As String = path
+        Dim attributes As Long
+        Dim separator As Long
+        Do While Len(currentPath) > 3
+            attributes = HistoryAttributes(StrPtr(currentPath))
+            If attributes = -1 Then Err.Raise 5, , "历史附件目录不存在或不可读。"
+            If (attributes And ATTR_REPARSE_POINT) <> 0 Then Err.Raise 5, , "历史附件路径含重解析点，已拒绝访问。"
+            If (attributes And ATTR_DIRECTORY) = 0 Then Err.Raise 5, , "历史附件父路径不是目录。"
+            separator = InStrRev(currentPath, "\")
+            If separator <= 0 Then Exit Do
+            currentPath = Left$(currentPath, separator - 1)
+        Loop
+    End Sub
+
+    Private Function AttachmentDirectory(ByVal create As Boolean) As String
+        Dim history As String = HistoryPath()
+        Dim separator As Long = InStrRev(history, "\")
+        If separator <= 0 Then Err.Raise 5, , "历史附件要求绝对本地目录。"
+        Dim parent As String = Left$(history, separator - 1)
+        CheckAncestors parent
+        Dim path As String = parent & "\TbAiHistory.attachments"
+        Dim attributes As Long = HistoryAttributes(StrPtr(path))
+        If attributes = -1 Then
+            If Not create Then Err.Raise 53, , "历史附件目录缺失。"
+            MkDir path
+        End If
+        CheckAncestors path
+        AttachmentDirectory = path
+    End Function
+
+    Private Function SafeLeaf(ByVal leaf As String) As Boolean
+        If Len(leaf) <> 40 Then Exit Function
+        If Right$(leaf, 8) <> ".dataurl" Then Exit Function
+        Dim i As Long, ch As String
+        For i = 1 To 32
+            ch = Mid$(leaf, i, 1)
+            If InStr(1, "0123456789abcdef", ch, vbBinaryCompare) = 0 Then Exit Function
+        Next
+        SafeLeaf = True
+    End Function
+
+    ' The hex digits of one freshly generated GUID (32 lowercase hex chars, no
+    ' separators). The caller adds whatever suffix or wrapping it needs: a
+    ' ".dataurl" leaf name (NewLeaf) or a bare session id (NewSessionId).
+    Private Function GuidHex() As String
+        Dim bytes(0 To 15) As Byte
+        If HistoryGuid(VarPtr(bytes(0))) <> 0 Then Err.Raise 5, , "无法生成历史标识。"
+        Dim i As Long, digits As String
+        For i = 0 To 15
+            digits = digits & LCase$(Right$("0" & Hex$(CLng(bytes(i))), 2))
+        Next
+        GuidHex = digits
+    End Function
+
+    Private Function NewLeaf() As String
+        NewLeaf = GuidHex() & ".dataurl"
+    End Function
+
+    ' A fresh id tagging every turn of one chat topic/session, so LoadIndex
+    ' can collapse them into a single history row and LoadEntry can replay
+    ' them together. Generated once per topic by the caller (TbAiAddin,
+    ' when the first turn of a new chat is saved), not here -- this module
+    ' stores whatever id it is given and stays unaware of what a "session"
+    ' means on the UI side.
+    Public Function NewSessionId() As String
+        NewSessionId = GuidHex()
+    End Function
+
+    Private Function SaveImageAt(ByVal images As Collection, ByVal index As Long, ByRef total As Long) As String
+        On Error GoTo Failed
+        Dim image As AiImagePart
+        Set image = images(index)
+        SaveImageAt = SaveImage(image, total)
+        Exit Function
+    Failed:
+        Warn mLastWarning, "图片未保存：历史图片对象无效。"
+    End Function
+
+    Private Function SaveImage(ByVal image As AiImagePart, ByRef total As Long) As String
+        On Error GoTo Failed
+        If image Is Nothing Then Err.Raise 5, , "图片为空。"
+        Dim checked As AiAttachment
+        Set checked = mAttachmentStore.FromDataUrl("data:" & image.MimeType & ";base64," & image.Base64Data, "history")
+        Dim validated As AiImagePart
+        Set validated = mAttachmentStore.ToImage(checked)
+        If image.ByteCount <> validated.ByteCount Then Err.Raise 5, , "图片字节元数据与实际数据不符。"
+        If total > MAX_TOTAL_IMAGE_BYTES - validated.ByteCount Then Err.Raise 5, , "历史图片总大小超过32 MiB。"
+        Dim folder As String = AttachmentDirectory(True)
+        Dim leaf As String = NewLeaf()
+        Dim path As String = folder & "\" & leaf
+        If HistoryAttributes(StrPtr(path)) <> -1 Then Err.Raise 5, , "历史附件标识已存在。"
+        Dim data() As Byte
+        data = Utf8BytesOf("data:" & validated.MimeType & ";base64," & validated.Base64Data)
+        If UBound(data) + 1 > MAX_DATA_URL_BYTES Then Err.Raise 5, , "历史图片超过大小限制。"
+        Dim f As Integer = FreeFile
+        Dim opened As Boolean
+        Open path For Binary Access Write Lock Read Write As #f
+        opened = True
+        Put #f, 1, data
+        Close #f
+        opened = False
+        total = total + validated.ByteCount
+        SaveImage = leaf
+        Exit Function
+    Failed:
+        Dim message As String = Err.Description
+        On Error Resume Next
+        If opened Then Close #f
+        On Error GoTo 0
+        Warn mLastWarning, "图片未保存：" & message
+    End Function
+
+    Private Function LoadImage(ByVal leaf As String, ByRef total As Long, ByRef warning As String) As AiImagePart
+        On Error GoTo Failed
+        If Not SafeLeaf(leaf) Then Err.Raise 5, , "历史附件引用无效。"
+        Dim folder As String = AttachmentDirectory(False)
+        Dim path As String = folder & "\" & leaf
+        Dim attributes As Long = HistoryAttributes(StrPtr(path))
+        If attributes = -1 Then Err.Raise 53, , "历史图片文件缺失。"
+        If (attributes And ATTR_REPARSE_POINT) <> 0 Then Err.Raise 5, , "历史图片是重解析点，已拒绝访问。"
+        If (attributes And ATTR_DIRECTORY) <> 0 Then Err.Raise 5, , "历史图片不是普通文件。"
+        Dim size As Long = FileLen(path)
+        If size <= 0 Or size > MAX_DATA_URL_BYTES Then Err.Raise 5, , "历史图片文件大小无效。"
+        Dim f As Integer = FreeFile
+        Dim opened As Boolean
+        Open path For Binary Access Read Lock Write As #f
+        opened = True
+        size = LOF(f)
+        If size <= 0 Or size > MAX_DATA_URL_BYTES Then Err.Raise 5, , "历史图片文件超过读取上限。"
+        Dim bytes() As Byte
+        ReDim bytes(0 To size - 1)
+        Get #f, , bytes
+        Close #f
+        opened = False
+        Dim checked As AiAttachment
+        Set checked = mAttachmentStore.FromDataUrl(Utf8DecodeBytes(bytes), leaf)
+        Dim image As AiImagePart
+        Set image = mAttachmentStore.ToImage(checked)
+        If total > MAX_TOTAL_IMAGE_BYTES - image.ByteCount Then Err.Raise 5, , "历史图片总大小超过32 MiB。"
+        total = total + image.ByteCount
+        Set LoadImage = image
+        Exit Function
+    Failed:
+        Dim message As String = Err.Description
+        On Error Resume Next
+        If opened Then Close #f
+        On Error GoTo 0
+        Warn warning, "图片未载入：" & message
+    End Function
+
+    ' The next line number to append. Module level so Append and Init agree.
+    Private mSeq As Long
+
+    ' The history file sits beside TbAi.ini under %APPDATA%\twinBASIC\.
+    Public Function HistoryPath() As String
+        Dim ini As String = mConfig.IniPath()
+        Dim slash As Long = InStrRev(ini, "\")
+        If slash > 0 Then
+            HistoryPath = Left$(ini, slash) & "TbAiHistory.json"
+        Else
+            HistoryPath = ini & "TbAiHistory.json"
+        End If
+    End Function
+
+    Private Sub MigrateLegacyHistoryIfNeeded()
+        On Error Resume Next
+        Dim target As String = HistoryPath()
+        If HistoryAttributes(StrPtr(target)) <> -1 Then Exit Sub
+
+        Dim legacyFolders(0 To 1) As String
+        legacyFolders(0) = mConfig.LegacyAddinsFolder()
+        Dim appData As String = Trim$(Environ$("APPDATA"))
+        Do While Len(appData) > 1 And Right$(appData, 1) = "\"
+            appData = Left$(appData, Len(appData) - 1)
+        Loop
+        If Len(appData) > 0 Then legacyFolders(1) = appData & "\twinBASIC\addins"
+
+        Dim srcFolder As String = ""
+        Dim srcHistory As String = ""
+        Dim i As Long
+        For i = 0 To 1
+            If Len(legacyFolders(i)) > 0 Then
+                Dim cand As String = legacyFolders(i) & "\TbAiHistory.json"
+                If LCase$(cand) <> LCase$(target) Then
+                    If HistoryAttributes(StrPtr(cand)) <> -1 Then
+                        srcFolder = legacyFolders(i)
+                        srcHistory = cand
+                        Exit For
+                    End If
+                End If
+            End If
+        Next
+        If Len(srcHistory) = 0 Then Exit Sub
+
+        EnsureHistoryFolder target
+        HistoryCopyFile StrPtr(srcHistory), StrPtr(target), 1
+
+        Dim srcAttach As String = srcFolder & "\TbAiHistory.attachments"
+        Dim attachAttrs As Long = HistoryAttributes(StrPtr(srcAttach))
+        If attachAttrs <> -1 And (attachAttrs And ATTR_DIRECTORY) <> 0 Then
+            Dim dstAttach As String = AttachmentDirectory(True)
+            Dim fileName As String = Dir$(srcAttach & "\*.dataurl")
+            Do While Len(fileName) > 0
+                HistoryCopyFile StrPtr(srcAttach & "\" & fileName), StrPtr(dstAttach & "\" & fileName), 1
+                fileName = Dir$()
+            Loop
+        End If
+        On Error GoTo 0
+    End Sub
+
+    Private Sub EnsureDirectory(ByVal folder As String)
+        If Len(folder) <= 3 Then Exit Sub
+        If HistoryAttributes(StrPtr(folder)) <> -1 Then Exit Sub
+        Dim sep As Long = InStrRev(folder, "\")
+        If sep > 3 Then EnsureDirectory Left$(folder, sep - 1)
+        MkDir folder
+    End Sub
+
+    Private Sub EnsureHistoryFolder(ByVal path As String)
+        Dim slash As Long = InStrRev(path, "\")
+        If slash > 1 Then EnsureDirectory Left$(path, slash - 1)
+    End Sub
+
+    ' Sets the next line number from what is already in the file. Call once
+    ' when the add-in starts, before any Append.
+    Public Sub Init()
+        MigrateLegacyHistoryIfNeeded
+        mSeq = CountLines() + 1
+    End Sub
+
+    ' Appends one complete conversation and returns the line number it got.
+    ' A failure (disk, lock) returns 0 and leaves the file as it was.
+    Public Function Append(ByVal q As String, ByVal a As String, Optional ByVal images As Collection = Nothing, Optional ByVal attachmentText As String = "", Optional ByVal session As String = "") As Long
+        mLastWarning = ""
+        Dim path As String = HistoryPath()
+        On Error GoTo Failed
+        EnsureHistoryFolder path
+        Dim imageRefs As String = ""
+        Dim total As Long, i As Long, count As Long
+        Dim leaf As String
+        Dim image As AiImagePart
+        If Not images Is Nothing Then
+            count = images.Count
+            If count > MAX_IMAGES Then
+                count = MAX_IMAGES
+                Warn mLastWarning, "仅保存前8张历史图片，其余图片未保存。"
+            End If
+            For i = 1 To count
+                leaf = SaveImageAt(images, i, total)
+                If Len(leaf) > 0 Then
+                    If Len(imageRefs) > 0 Then imageRefs = imageRefs & ","
+                    imageRefs = imageRefs & "{" & mJson.Field("file", leaf) & "}"
+                End If
+            Next
+        End If
+        If Len(attachmentText) > MAX_ATTACHMENT_TEXT_CHARS Then
+            attachmentText = Left$(attachmentText, MAX_ATTACHMENT_TEXT_CHARS)
+            Warn mLastWarning, "历史文本附件已截断。"
+        End If
+        Dim line As String = "{" & mJson.Q() & "q" & mJson.Q() & ": " & mJson.Quote(q) & _
+                            ", " & mJson.Q() & "a" & mJson.Q() & ": " & mJson.Quote(a) & _
+                            "," & mJson.Field("attachmentText", attachmentText) & _
+                            "," & mJson.Field("attachmentWarning", mLastWarning) & _
+                            "," & mJson.Field("session", session) & _
+                            "," & mJson.Q() & "images" & mJson.Q() & ":[" & imageRefs & "]}" & vbLf
+        Dim bytes() As Byte
+        bytes = Utf8BytesOf(line)
+        Dim seq As Long = mSeq
+        Dim f As Integer = FreeFile
+        Dim opened As Boolean
+        Open path For Binary Access Read Write Lock Read Write As #f
+        opened = True
+        Dim sz As Long = LOF(f)
+        If sz > 0 Then
+            Dim lastByte As Byte
+            Get #f, sz, lastByte
+            If lastByte <> 10 Then bytes = Utf8BytesOf(vbLf & line)
+        End If
+        Put #f, sz + 1, bytes
+        Close #f
+        opened = False
+        mSeq = mSeq + 1
+        Append = seq
+        Exit Function
+    Failed:
+        Dim message As String = Err.Description
+        On Error Resume Next
+        If opened Then Close #f
+        On Error GoTo 0
+        Warn mLastWarning, "历史文字未保存：" & message
+        Append = 0
+    End Function
+
+    ' Every KEPT TOPIC's number and question, in file order (oldest first).
+    ' The caller reverses if it wants newest first. The answer is
+    ' deliberately not loaded: it is fetched per replay.
+    '
+    ' One line per turn is still written to disk (Append never changes), but
+    ' every line sharing the same non-empty "session" id is one topic that
+    ' keeps growing as the chat continues, and gets exactly ONE row here --
+    ' labelled with the FIRST such line's question (the row a later turn's
+    ' Append call never adds a second row for; see TbAiAddin's SaveHistory).
+    ' A session's lines are NOT required to be adjacent: replaying an OLDER
+    ' topic and continuing it appends the new turn at the current end of the
+    ' file, which can sit well after other, unrelated topics saved in
+    ' between -- so every session id seen so far is remembered (not just the
+    ' immediately previous line's), and a later line with an id seen earlier
+    ' anywhere in the file adds no new row, however far apart the two are.
+    ' A line that fails to parse is simply skipped.
+    Public Function LoadIndex() As Collection
+        Dim result As New Collection
+        Dim text As String = ReadAll()
+        If Len(text) = 0 Then Exit Function
+        Dim lines() As String
+        lines = Split(text, vbLf)
+        Dim seq As Long
+        seq = 0
+        Dim seenSessions As New Collection
+        Dim i As Long
+        For i = 0 To UBound(lines)
+            seq = seq + 1
+            Dim line As String = lines(i)
+            If Len(Trim$(line)) > 0 Then
+                Dim root As JsonValue = mJson.Parse(line)
+                If Not root Is Nothing Then
+                    Dim thisSession As String = mJson.AtText(root, "session")
+                    Dim alreadySeen As Boolean
+                    alreadySeen = False
+                    If Len(thisSession) > 0 Then
+                        On Error Resume Next
+                        Dim probe As Variant
+                        probe = seenSessions.Item(thisSession)
+                        alreadySeen = (Err.Number = 0)
+                        Err.Clear
+                        On Error GoTo 0
+                    End If
+                    If Len(thisSession) = 0 Or Not alreadySeen Then
+                        Dim q As String = mJson.AtText(root, "q")
+                        q = Replace$(q, vbCrLf, " ")
+                        q = Replace$(q, vbLf, " ")
+                        q = Replace$(q, vbCr, " ")
+                        result.Add CStr(seq) & "|" & Trim$(q)
+                    End If
+                    If Len(thisSession) > 0 And Not alreadySeen Then
+                        seenSessions.Add True, thisSession
+                    End If
+                End If
+            End If
+        Next
+        Set LoadIndex = result
+    End Function
+
+    ' Parses one history JSONL line into a single turn's fields: the
+    ' question, answer, text attachment and any validated images -- the
+    ' same bounds (MAX_ATTACHMENT_TEXT_CHARS, MAX_IMAGES) LoadEntry always
+    ' enforced for its one line, now factored out so a multi-turn topic can
+    ' apply them per turn. total is a byte budget the CALLER owns and
+    ' passes across every turn of a topic, so a whole topic's images stay
+    ' capped at MAX_TOTAL_IMAGE_BYTES in aggregate, not per turn. sessionOut
+    ' receives the line's "session" field ("" for a legacy or deliberately
+    ' ungrouped line). Nothing is returned for an unparseable line.
+    Private Function ParseEntryLine(ByVal line As String, ByRef total As Long, _
+                                    ByRef warning As String, ByRef sessionOut As String) As HistoryTurn
+        sessionOut = ""
+        If Len(Trim$(line)) = 0 Then Exit Function
+        Dim root As JsonValue = mJson.Parse(line)
+        If root Is Nothing Then Exit Function
+        Dim t As New HistoryTurn
+        t.Q = mJson.AtText(root, "q")
+        t.A = mJson.AtText(root, "a")
+        Set t.Images = New Collection
+        t.AttachmentText = mJson.AtText(root, "attachmentText")
+        If Len(t.AttachmentText) > MAX_ATTACHMENT_TEXT_CHARS Then
+            t.AttachmentText = Left$(t.AttachmentText, MAX_ATTACHMENT_TEXT_CHARS)
+            Warn warning, "历史文本附件已截断。"
+        End If
+        Warn warning, mJson.AtText(root, "attachmentWarning")
+        Dim refs As JsonValue
+        Set refs = mJson.At(root, "images")
+        If Not refs Is Nothing Then
+            If refs.Kind <> "array" Then
+                Warn warning, "历史图片引用格式无效。"
+            Else
+                Dim count As Long = refs.Items.Count
+                If count > MAX_IMAGES Then
+                    count = MAX_IMAGES
+                    Warn warning, "仅载入前8张历史图片。"
+                End If
+                Dim i As Long
+                Dim image As AiImagePart
+                For i = 1 To count
+                    Dim imageWarning As String = ""
+                    Set image = LoadImage(mJson.AtText(refs.Items(i), "file"), total, imageWarning)
+                    Warn warning, imageWarning
+                    If Not image Is Nothing Then t.Images.Add image
+                Next
+            End If
+        End If
+        sessionOut = mJson.AtText(root, "session")
+        Set ParseEntryLine = t
+    End Function
+
+    ' A single topic cannot grow past this many turns in one replay/scan,
+    ' however many lines on disk happen to share its session id -- a sane
+    ' ceiling against a pathological or corrupted file, mirroring the other
+    ' fixed caps in this module (MAX_IMAGES etc.).
+    Private Const MAX_GROUP_TURNS As Long = 300
+
+    ' One complete chat topic, read from the line its FIRST turn was saved
+    ' at. When that line carries a non-empty "session" id, every following
+    ' line sharing the same id is part of the same topic and is read too
+    ' (stopping at the first mismatch, EOF, or MAX_GROUP_TURNS); a legacy or
+    ' deliberately ungrouped line (empty/missing session) stays a
+    ' single-turn topic exactly as this function always behaved.
+    Public Function LoadEntry(ByVal seq As Long) As HistoryEntry
+        If seq < 1 Then Exit Function
+        Dim text As String = ReadAll()
+        If Len(text) = 0 Then Exit Function
+        Dim lines() As String
+        lines = Split(text, vbLf)
+        If seq > UBound(lines) + 1 Then Exit Function
+        Dim total As Long
+        Dim loadedWarning As String
+        Dim session As String
+        Dim firstTurn As HistoryTurn
+        Set firstTurn = ParseEntryLine(lines(seq - 1), total, loadedWarning, session)
+        If firstTurn Is Nothing Then Exit Function
+        Dim e As New HistoryEntry
+        e.Seq = seq
+        e.Session = session
+        e.Q = firstTurn.Q
+        e.A = firstTurn.A
+        Set e.Images = firstTurn.Images
+        e.AttachmentText = firstTurn.AttachmentText
+        Set e.Turns = New Collection
+        e.Turns.Add firstTurn
+        If Len(session) > 0 Then
+            ' Scan every remaining line to EOF, not just the ones immediately
+            ' following seq: a continuation appended after replaying this
+            ' very topic can sit past other, unrelated topics saved in
+            ' between (see LoadIndex's header comment). A non-matching or
+            ' unparseable line is simply skipped, never treated as the end
+            ' of the topic.
+            Dim scanSeq As Long = seq + 1
+            Do While scanSeq <= UBound(lines) + 1 And e.Turns.Count < MAX_GROUP_TURNS
+                Dim scanSession As String
+                Dim scanTurn As HistoryTurn
+                Set scanTurn = ParseEntryLine(lines(scanSeq - 1), total, loadedWarning, scanSession)
+                If Not scanTurn Is Nothing Then
+                    If scanSession = session Then e.Turns.Add scanTurn
+                End If
+                scanSeq = scanSeq + 1
+            Loop
+        End If
+        e.AttachmentWarning = loadedWarning
+        Set LoadEntry = e
+    End Function
+
+    ' How many lines the file has, for the next append's line number.
+    Public Function CountLines() As Long
+        Dim text As String = ReadAll()
+        If Len(text) = 0 Then
+            CountLines = 0
+            Exit Function
+        End If
+        Dim cnt As Long = 0
+        Dim p As Long = InStr(1, text, vbLf, vbBinaryCompare)
+        Do While p > 0
+            cnt = cnt + 1
+            p = InStr(p + 1, text, vbLf, vbBinaryCompare)
+        Loop
+        If Right$(text, 1) <> vbLf Then cnt = cnt + 1
+        CountLines = cnt
+    End Function
+
+    ' The file's text, decoded as UTF-8. An empty or unreadable file gives "".
+    Private Function ReadAll() As String
+        Dim path As String = HistoryPath()
+        On Error GoTo Failed
+        Dim f As Integer = FreeFile
+        Open path For Binary As #f
+        Dim sz As Long = LOF(f)
+        Close #f
+        If sz <= 0 Then
+            ReadAll = ""
+            Exit Function
+        End If
+        Dim bytes() As Byte
+        ReDim bytes(0 To sz - 1)
+        Open path For Binary As #f
+        Get #f, , bytes
+        Close #f
+        ReadAll = Utf8DecodeBytes(bytes)
+        Exit Function
+    Failed:
+        ReadAll = ""
+    End Function
+
+    ' UTF-8 encoding, so Chinese and any other non-ASCII survive the file.
+    ' The same as the request-body encoder: the file is written in binary
+    ' for the same reason the request body is sent as bytes.
+    Private Declare PtrSafe Function WideCharToMultiByte Lib "kernel32" ( _
+        ByVal CodePage As Long, ByVal dwFlags As Long, ByVal lpWideCharStr As LongPtr, _
+        ByVal cchWideChar As Long, ByVal lpMultiByteStr As LongPtr, ByVal cbMultiByte As Long, _
+        ByVal lpDefaultChar As LongPtr, ByVal lpUsedDefaultChar As LongPtr) As Long
+
+    Private Function Utf8BytesOf(ByVal text As String) As Byte()
+        Dim n As Long = Len(text)
+        If n <= 0 Then
+            Dim empty() As Byte
+            ReDim empty(0 To 0)
+            Utf8BytesOf = empty
+            Exit Function
+        End If
+        Dim size As Long = WideCharToMultiByte(65001, 0, StrPtr(text), n, 0, 0, 0, 0)
+        Dim b() As Byte
+        If size > 0 Then
+            ReDim b(0 To size - 1)
+            WideCharToMultiByte 65001, 0, StrPtr(text), n, VarPtr(b(0)), size, 0, 0
+            Utf8BytesOf = b
+        Else
+            ' API refused: keep ASCII bytes, mark the rest.
+            ReDim b(0 To n - 1)
+            Dim i As Long
+            Dim ch As Long
+            For i = 1 To n
+                ch = Asc(Mid$(text, i, 1))
+                If ch < 0 Or ch > 255 Then ch = 63
+                b(i - 1) = CByte(ch)
+            Next
+            Utf8BytesOf = b
+        End If
+    End Function
+
+    ' Decodes UTF-8 bytes to a string. All the arithmetic is on Long values:
+    ' a Byte masked and multiplied would overflow (error 6) exactly as it did
+    ' in the response decoder, so every byte is widened to Long first.
+    Private Function Utf8DecodeBytes(ByRef data() As Byte) As String
+        Dim n As Long
+        On Error Resume Next
+        n = UBound(data) + 1
+        If Err.Number <> 0 Then n = 0
+        On Error GoTo 0
+        If n <= 0 Then Exit Function
+        Dim out As String
+        out = ""
+        Dim p As Long
+        p = 0
+        Dim b0 As Long
+        Dim b1 As Long
+        Dim b2 As Long
+        Dim b3 As Long
+        Dim cp As Long
+        Dim supp As Long
+        Do While p < n
+            b0 = CLng(data(p))
+            If b0 < 128 Then
+                cp = b0
+                p = p + 1
+            ElseIf b0 < 194 Then
+                cp = 63
+                p = p + 1
+            ElseIf b0 < 224 Then
+                If p + 1 < n Then
+                    b1 = CLng(data(p + 1))
+                    If (b1 And &HC0&) = &H80& Then
+                        cp = (b0 And 31) * 64 + (b1 And 63)
+                        p = p + 2
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            ElseIf b0 < 240 Then
+                If p + 2 < n Then
+                    b1 = CLng(data(p + 1))
+                    b2 = CLng(data(p + 2))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& Then
+                        cp = (b0 And 15) * 4096 + (b1 And 63) * 64 + (b2 And 63)
+                        If cp < &H800& Then cp = 63
+                        p = p + 3
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            ElseIf b0 < 245 Then
+                If p + 3 < n Then
+                    b1 = CLng(data(p + 1))
+                    b2 = CLng(data(p + 2))
+                    b3 = CLng(data(p + 3))
+                    If (b1 And &HC0&) = &H80& And (b2 And &HC0&) = &H80& And (b3 And &HC0&) = &H80& Then
+                        cp = (b0 And 7) * 262144 + (b1 And 63) * 4096 + (b2 And 63) * 64 + (b3 And 63)
+                        If cp < &H10000& Or cp > &H10FFFF& Then cp = 63
+                        p = p + 4
+                    Else
+                        cp = 63
+                        p = p + 1
+                    End If
+                Else
+                    cp = 63
+                    p = p + 1
+                End If
+            Else
+                cp = 63
+                p = p + 1
+            End If
+            If cp > 0 And cp <= 65535 Then
+                If cp >= &HD800& And cp <= &HDFFF& Then
+                    out = out & "?"
+                Else
+                    out = out & Utf16UnitChar(cp)
+                End If
+            ElseIf cp >= &H10000& And cp <= &H10FFFF& Then
+                supp = cp - &H10000&
+                out = out & Utf16UnitChar(&HD800& + (supp \ 1024)) & Utf16UnitChar(&HDC00& + (supp And 1023))
+            ElseIf cp > &H10FFFF& Then
+                out = out & "?"
+            End If
+        Loop
+        Utf8DecodeBytes = out
+    End Function
+
+    Private Function Utf16UnitChar(ByVal code As Long) As String
+        If code > 32767 Then code = code - 65536
+        Utf16UnitChar = ChrW$(code)
+    End Function
+
+End Module

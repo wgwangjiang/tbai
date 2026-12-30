@@ -1,0 +1,94 @@
+' One queued user prompt waiting for delivery at the next safe tool-loop boundary.
+Public Class QueuedUserEntry
+    Public Id As Long
+    Public Text As String
+    Public AttachmentText As String
+    Public Images As Collection
+    Public Attachments As Collection
+End Class
+
+' One bounded edit/compile session. Kept across AddinTimer ticks so the
+' compiler is never asked to work while its add-in callback waits for it.
+Public Class ToolLoopState
+    Public Endpoint As AiEndpoint
+    Public Context As AiContext
+    Public Messages As Collection
+    Public DeferredFeedback As Collection
+    Public QueuedUserMessages As Collection
+    Public NextQueueId As Long
+    Public BatchCalls As Collection
+    Public BatchIndex As Long
+    Public BatchOfferedTools As String
+    Public BatchWrote As Boolean
+    Public ProjectPath As String
+    Public RequestMode As Long
+    Public ReadOnlySession As Boolean
+    Public Rounds As Long
+    ' One protocol correction for the entire session, including timer resumes.
+    Public TextToolRecoveryUsed As Boolean
+    ' True when the endpoint refused the tools once: the rest of this turn
+    ' offers no tools, so a protocol correction cannot bring them back.
+    Public ToolsRefused As Boolean
+    Public Seen As Collection
+    Public RanCount As Long
+    Public RanNames As String
+    Public RepeatStreak As Long
+    ' Rounds since the last real forward step (a successful write, or a
+    ' mutating form tool dispatched). Resets on progress; a long task that
+    ' keeps landing edits can run far past a single fixed round count, while
+    ' one that only varies its wording without ever landing an edit is still
+    ' stopped -- this is a second, slower-tripping backstop alongside the
+    ' exact-repeat RepeatStreak check, not a replacement for it.
+    Public RoundsSinceProgress As Long
+    Public HasRead As Boolean
+    Public ReadPath As String
+    Public ReadText As String
+    Public StateVersion As Long
+    Public WroteAny As Boolean
+    Public ReasoningText As String
+    Public CompileAttempts As Long
+    Public FailedRepairChecks As Long
+    Public RepairBaseline As Boolean
+    Public RepairFeedbackSent As Boolean
+    Public LastDiagnosticSignature As String
+    Public CompileNote As String
+    Public LastEditedPath As String
+    Public LastEditedText As String
+    Public CompilePassed As Boolean
+    Public ActionBaseline As String
+    Public FormSnapshot As String
+    Public PendingFormCall As AiToolCall
+    Public PendingReadCall As AiToolCall
+    Public PendingReadTarget As String
+    Public PendingReadText As String
+    Public PendingReadSawEditor As Boolean
+    Public PendingReadSawEmpty As Boolean
+    Public PendingReadPolls As Long
+    Public PendingReadGeneration As Long
+    Public PendingReadOpenError As Long
+    Public PendingReadStarted As LongLong
+    Public PendingReadProject As Project
+    Public LastEditedFormPath As String
+    Public LastEditedFormText As String
+    Public PendingRequestLabel As String
+    Public PendingRoundTools As String
+    Public PendingRoundLimit As Boolean
+    Public PendingStallLimit As Boolean
+    Public PendingForcedWrap As Boolean
+    Public PendingToolsFallback As Boolean
+    Public PendingHttpResult As AiResult
+    Public LastStreamAnswer As String
+    Public LastStreamThinking As String
+    Public LastStreamUiTick As LongLong
+    Public LastStreamElapsedSec As Long
+    Public CompileSoftRecoveries As Long
+    Public SameDiagnosticStreak As Long
+    Public BatchCountedRepeat As Boolean
+
+    Public Sub New()
+        Set Messages = New Collection
+        Set DeferredFeedback = New Collection
+        Set QueuedUserMessages = New Collection
+        Set Seen = New Collection
+    End Sub
+End Class

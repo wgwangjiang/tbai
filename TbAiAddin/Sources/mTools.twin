@@ -1,0 +1,1091 @@
+' mTools -- the tools the model may call to change the code itself.
+'
+' This is the difference from v0.2.41: there the model was told to WRITE a
+' JSON edit object into its answer text, and the add-in parsed it out. Here
+' the model CALLS a function instead: the request carries a "tools" array,
+' the answer comes back as tool_calls, and the add-in runs the named tool
+' and sends the result back. It can then read again and fix what it got
+' wrong, which is the point of the change.
+'
+' The four tools work on the ACTIVE CODE EDITOR, never on a design surface.
+' Each returns a short text the model sees as the tool's result.
+
+Public Class AnchorHit
+    ' Where the anchor was found in the file (1-based); 0 means not found.
+    Public Pos As Long
+    ' The length of the matched block, in the form it occurs in the file.
+    Public Length As Long
+    ' Total occurrences found in the target text and up to 6 1-based line numbers.
+    Public MatchCount As Long
+    Public MatchLines As String
+    ' True when the file itself uses LF line endings.
+    Public FileUsesLf As Boolean
+    ' True when the match came from the LF variant of the anchor.
+    Public MatchedLf As Boolean
+End Class
+
+Public Class ToolCallResult
+    Public Text As String              ' what the model is told
+    Public FilePath As String          ' active editor path for this call
+    Public ReadOk As Boolean           ' True only when read_file returned the file
+    Public StopTurn As Boolean         ' source could not be confirmed; do not offer writes
+    Public NeedsRead As Boolean        ' file/path changed; read again before writing
+    Public Wrote As Boolean            ' True when the file content changed
+    ' The file's text from BEFORE and AFTER this call changed it, so the
+    ' add-in can undo only when the same file still has the AI-written text.
+    Public BeforeText As String
+    Public AfterText As String
+    Public BeforePath As String
+End Class
+
+Public Module mTools
+
+    ' Tool arrays for the two phases of an edit turn.
+    '
+    ' The FORM write tools (add_form_control, set_form_property) belong to
+    ' BOTH phases: they are bound to a form snapshot, not to the source text,
+    ' so a form write (which invalidates the source read) must not withdraw
+    ' them. Only the CODE write tools follow the source-read state.
+    Public Function ReadToolsJson() As String
+        ReadToolsJson = "[" & ReadToolDef() & "," & SearchToolDef() & "," & _
+            DiagnosticsToolDef() & "," & mFormTools.ReadToolDef() & "]"
+    End Function
+
+    ' Fixed toolset for editing mode so prompt caches remain valid across
+    ' read/write/compile rounds. Phase and snapshot rules remain enforced at dispatch.
+    Public Function AllToolsJson() As String
+        AllToolsJson = "[" & ReadToolDef() & "," & SearchToolDef() & "," & DiagnosticsToolDef() & "," & _
+            WriteToolDefs() & "," & mFormTools.ReadToolDef() & "," & mFormTools.WriteToolDef() & "," & _
+            mFormTools.EditToolDef() & "," & mFormTools.RemoveToolDef() & "]"
+    End Function
+
+    Private Function ReadToolDef() As String
+        ReadToolDef = ToolDef("read_file", _
+            "Read the active source, or a named source under this project's Sources folder. " & _
+            "Output includes 1-based display line numbers ('N: '); omit them in find_text/after_text. " & _
+            "Pass start_line/end_line to inspect a slice of a large file. Skip calling this when the " & _
+            "active file was already pre-loaded in full or synced after compile check and unchanged.", _
+            "{" & ArgStr("path", "Optional exact project source path from search_project, diagnostics, or project list; omit for active editor") & ", " & _
+            ArgInt("start_line", "Optional 1-based first line to read") & ", " & _
+            ArgInt("end_line", "Optional 1-based last line to read (defaults to start_line + 399 when only start_line is set)") & "}")
+    End Function
+
+    Private Function SearchToolDef() As String
+        SearchToolDef = ToolDef("search_project", _
+            "Search source files (.twin/.bas/.cls) under the current project's Sources folder for a symbol, identifier, or text literal. " & _
+            "Returns matching '<path>:<line>: <text>' lines (up to 40 matches) without changing files or invalidating your current read state.", _
+            "{" & ArgStr("query", "Non-empty search text (symbol, procedure name, or literal; up to 200 chars)") & ", " & _
+            ArgBool("case_sensitive", "Optional true for case-sensitive match; default false") & ", " & _
+            ArgStr("path_prefix", "Optional path substring filter (e.g. 'Sources/Sub/')") & "}", _
+            "query")
+    End Function
+
+    Private Function DiagnosticsToolDef() As String
+        DiagnosticsToolDef = ToolDef("get_diagnostics", _
+            "Read the IDE's current live compiler errors, warnings, and hints (plus source snippets around up to 3 errors) " & _
+            "without saving or changing any file.", _
+            "{}")
+    End Function
+
+    Private Function WriteToolDefs() As String
+        Dim parts As String = ""
+        ' Each tool may batch 1-8 of its own kind of edit via "edits" instead
+        ' of a single top-level operation (same pattern as add_form_control's
+        ' "controls" batch): every edits[] item has the exact same fields as
+        ' this tool's own top-level call. The two are mutually exclusive --
+        ' enforced at runtime in Run(), since geometry-style either/or rules
+        ' are not expressed here at the JSON-schema level either.
+        Dim replaceItemProps As String = ArgStr("find_text", "The exact text to replace, copied from the file") & ", " & _
+            ArgStr("new_text", "The text to put in its place")
+        parts = parts & ToolDef("replace_text", _
+            "Replace one exact piece of the file with new text, or several at once via edits (1-8 items, " & _
+            "each shaped like {find_text, new_text}: omit find_text/new_text at the top level and put every " & _
+            "replacement inside edits instead; never both). find_text must match the file exactly, including " & _
+            "indentation. Edits are applied in order, each against the file as the ones before it left it. If " & _
+            "any edit's find_text does not match, NOTHING in the call is written: fix that edit (or its order) " & _
+            "and resend the whole call. Prefer edits over several separate replace_text calls whenever more " & _
+            "than one part of THIS file needs changing in this response.", _
+            "{" & replaceItemProps & ", " & _
+            EditsProp("1-8 replacements to apply in order instead of the top-level find_text/new_text; do not combine the two.", _
+                replaceItemProps, "find_text", "new_text") & "}")
+        Dim insertItemProps As String = ArgStr("after_text", "The exact text to insert after, copied from the file") & ", " & _
+            ArgStr("text", "The text to insert")
+        parts = parts & ", " & ToolDef("insert_text", _
+            "Insert new text immediately after an exact anchor in the file, or several at once via edits (1-8 " & _
+            "items, each shaped like {after_text, text}: omit after_text/text at the top level and put every " & _
+            "insertion inside edits instead; never both). Edits are applied in order, each against the file as " & _
+            "the ones before it left it. If any edit's after_text does not match, NOTHING in the call is " & _
+            "written. Prefer edits over several separate insert_text calls whenever more than one part of THIS " & _
+            "file needs an insertion in this response.", _
+            "{" & insertItemProps & ", " & _
+            EditsProp("1-8 insertions to apply in order instead of the top-level after_text/text; do not combine the two.", _
+                insertItemProps, "after_text", "text") & "}")
+        Dim deleteItemProps As String = ArgStr("find_text", "The exact text to delete, copied from the file")
+        parts = parts & ", " & ToolDef("delete_text", _
+            "Delete one exact piece of text from the file, or several at once via edits (1-8 items, each " & _
+            "shaped like {find_text}: omit find_text at the top level and put every deletion inside edits " & _
+            "instead; never both). Edits are applied in order, each against the file as the ones before it " & _
+            "left it. If any edit's find_text does not match, NOTHING in the call is written. Prefer edits over " & _
+            "several separate delete_text calls whenever more than one part of THIS file needs deleting in " & _
+            "this response.", _
+            "{" & deleteItemProps & ", " & _
+            EditsProp("1-8 deletions to apply in order instead of the top-level find_text; do not combine the two.", _
+                deleteItemProps, "find_text") & "}")
+        WriteToolDefs = parts
+    End Function
+
+    ' One tool definition.
+    Private Function ToolDef(ByVal name As String, ByVal desc As String, _
+                             ByVal props As String, ParamArray required() As Variant) As String
+        Dim reqText As String = ""
+        Dim i As Long
+        For i = LBound(required) To UBound(required)
+            If Len(reqText) > 0 Then reqText = reqText & ", "
+            reqText = reqText & mJson.Quote(CStr(required(i)))
+        Next
+        Dim params As String = "{" & mJson.Q() & "type" & mJson.Q() & ": " & mJson.Quote("object")
+        If Len(props) > 0 And props <> "{}" Then
+            params = params & ", " & mJson.Q() & "properties" & mJson.Q() & ": " & props
+        End If
+        If Len(reqText) > 0 Then
+            params = params & ", " & mJson.Q() & "required" & mJson.Q() & ": [" & reqText & "]"
+        End If
+        params = params & "}"
+        ToolDef = "{" & mJson.Q() & "type" & mJson.Q() & ": " & mJson.Quote("function") & _
+            ", " & mJson.Q() & "function" & mJson.Q() & ": {" & _
+            mJson.Q() & "name" & mJson.Q() & ": " & mJson.Quote(name) & ", " & _
+            mJson.Q() & "description" & mJson.Q() & ": " & mJson.Quote(desc) & ", " & _
+            mJson.Q() & "parameters" & mJson.Q() & ": " & params & "}}"
+    End Function
+
+    ' Flattens every line ending to LF. A single Replace is not enough:
+    ' Replace(text, vbLf, vbCrLf) turns an EXISTING CRLF into CRCRLF,
+    ' because the replacement text is not rescanned.
+    Private Function FlattenEndings(ByVal text As String) As String
+        Dim flat As String = Replace(text, vbCrLf, vbLf)
+        flat = Replace(flat, vbCr, vbLf)
+        FlattenEndings = flat
+    End Function
+
+    ' Does the file use LF line endings (and no CRLF at all)?
+    Private Function FileUsesLf(ByVal text As String) As Boolean
+        FileUsesLf = (InStr(text, vbLf) > 0 And InStr(text, vbCrLf) = 0)
+    End Function
+
+    ' Finds findText inside text and returns its 1-based position, or 0.
+    ' The exact match wins. When it fails, the same text with the OTHER line
+    ' ending is tried, because a model reproduces a multi-line block with LF
+    ' while the file usually uses CRLF.
+    '
+    ' fileUsesLf says how the FILE ends its lines (so the replacement can use
+    ' the same endings). anchorIsLf says which VARIANT of findText matched
+    ' (so the matched length can be taken from the text that is really in
+    ' the file).
+    ' Finds findText inside text. Returns a class holding the position, the
+    ' length of the matched block (in the form it occurs in the file), the
+    ' file's line endings and which variant matched. A class keeps the two
+    ' facts together without module state and without a ByRef argument
+    ' inside an expression (twinBASIC rejects the latter).
+    Private Function LineNumberAtPos(ByVal text As String, ByVal pos As Long) As Long
+        If pos <= 1 Then
+            LineNumberAtPos = 1
+            Exit Function
+        End If
+        Dim lineNo As Long = 1
+        Dim i As Long = 1
+        Dim n As Long = pos - 1
+        Do While i <= n
+            Dim ch As String = Mid$(text, i, 1)
+            If ch = vbCr Then
+                lineNo = lineNo + 1
+                If i < n Then
+                    If Mid$(text, i + 1, 1) = vbLf Then i = i + 1
+                End If
+            ElseIf ch = vbLf Then
+                lineNo = lineNo + 1
+            End If
+            i = i + 1
+        Loop
+        LineNumberAtPos = lineNo
+    End Function
+
+    Private Sub PopulateMatchMultiplicity(ByVal text As String, ByVal matchedNeedle As String, ByVal hit As AnchorHit)
+        hit.MatchCount = 1
+        hit.MatchLines = CStr(LineNumberAtPos(text, hit.Pos))
+        Dim nextPos As Long = InStr(hit.Pos + 1, text, matchedNeedle, vbBinaryCompare)
+        Do While nextPos > 0
+            hit.MatchCount = hit.MatchCount + 1
+            If hit.MatchCount <= 6 Then
+                hit.MatchLines = hit.MatchLines & ", " & CStr(LineNumberAtPos(text, nextPos))
+            End If
+            nextPos = InStr(nextPos + 1, text, matchedNeedle, vbBinaryCompare)
+        Loop
+        If hit.MatchCount > 6 Then hit.MatchLines = hit.MatchLines & ", ..."
+    End Sub
+
+    Private Function FindAnchor(ByVal text As String, ByVal findText As String) As AnchorHit
+        Dim hit As New AnchorHit
+        hit.FileUsesLf = FileUsesLf(text)
+        hit.MatchedLf = False
+        Dim pos As Long = InStr(text, findText)
+        If pos > 0 Then
+            hit.Pos = pos
+            hit.Length = Len(findText)
+            PopulateMatchMultiplicity text, findText, hit
+            Set FindAnchor = hit
+            Exit Function
+        End If
+        ' Try BOTH endings: a file that was hand-edited can hold CRLF and
+        ' LF at the same time, so the file's dominant ending is no proof.
+        Dim flatAnchor As String = FlattenEndings(findText)
+        Dim variants(1) As String
+        variants(0) = Replace(flatAnchor, vbLf, vbCrLf)
+        variants(1) = flatAnchor
+        Dim k As Long
+        For k = 0 To 1
+            If variants(k) = findText Then variants(k) = ""
+            If Len(variants(k)) > 0 Then
+                pos = InStr(text, variants(k))
+                If pos > 0 Then
+                    hit.Pos = pos
+                    hit.MatchedLf = (variants(k) = flatAnchor)
+                    hit.Length = Len(variants(k))
+                    PopulateMatchMultiplicity text, variants(k), hit
+                    Set FindAnchor = hit
+                    Exit Function
+                End If
+            End If
+        Next k
+        Set FindAnchor = hit
+    End Function
+
+    ' Rewrites newText with the file's own line endings. The normalisation
+    ' is two steps on purpose: flattening first means the second Replace can
+    ' never see a CRLF, so it can never produce a CRCRLF.
+    Private Function MatchEndings(ByVal newText As String, ByVal fileUsesLf As Boolean) As String
+        Dim flat As String = FlattenEndings(newText)
+        If fileUsesLf Then
+            MatchEndings = flat
+        Else
+            MatchEndings = Replace(flat, vbLf, vbCrLf)
+        End If
+    End Function
+
+    ' Collapses every run of whitespace to a single space, so a comparison
+    ' can see through indentation differences.
+    Private Function CollapseSpace(ByVal text As String) As String
+        Dim flat As String = Replace(Replace(text, vbCrLf, vbLf), vbLf, " ")
+        flat = Replace(flat, vbCr, " ")
+        Do While InStr(flat, "  ") > 0
+            flat = Replace(flat, "  ", " ")
+        Loop
+        CollapseSpace = flat
+    End Function
+
+    ' True when both texts break their lines in the same places. The
+    ' comparison ignores the indentation but not the line breaks.
+    Private Function SameLineBreaks(ByVal text As String, ByVal findText As String) As Boolean
+        Dim a As String = Replace(Replace(text, vbCrLf, vbLf), vbCr, vbLf)
+        Dim b As String = Replace(Replace(findText, vbCrLf, vbLf), vbCr, vbLf)
+        Dim i As Long, j As Long
+        i = 1: j = 1
+        Do
+            i = InStr(i, a, vbLf)
+            j = InStr(j, b, vbLf)
+            If i = 0 And j = 0 Then
+                SameLineBreaks = True
+                Exit Function
+            End If
+            If i = 0 Or j = 0 Then
+                SameLineBreaks = False
+                Exit Function
+            End If
+            If i <> j Then
+                ' The break is at a different offset: the text differs in
+                ' more than the indentation.
+                SameLineBreaks = False
+                Exit Function
+            End If
+            i = i + 1: j = j + 1
+        Loop
+    End Function
+
+    ' A short, actionable hint about why an anchor did not match: the file's
+    ' line ending, and whether a whitespace-only difference is the cause.
+    Private Function AnchorHint(ByVal text As String, ByVal findText As String) As String
+        Dim hint As String = ""
+        If InStr(text, vbCrLf) > 0 And InStr(findText, vbCrLf) = 0 And InStr(findText, vbLf) > 0 Then
+            hint = hint & " The file uses CRLF line endings while your text uses LF."
+        ElseIf InStr(text, vbLf) > 0 And InStr(text, vbCrLf) = 0 And InStr(findText, vbCrLf) > 0 Then
+            hint = hint & " The file uses LF line endings while your text uses CRLF."
+        End If
+        ' Compare with every run of whitespace collapsed, so an indentation
+        ' difference is detected. The line BREAKS must be in the same places:
+        ' a model that wrote a space where the file has a line break can
+        ' never be matched by the tool, and telling it "your text IS in the
+        ' file" would make it retry forever.
+        Dim strippedFile As String = CollapseSpace(text)
+        Dim strippedFind As String = CollapseSpace(findText)
+        If InStr(strippedFile, strippedFind) > 0 And SameLineBreaks(text, findText) Then
+            hint = hint & " Ignoring the spacing, your text IS in the file: the difference is in the indentation."
+        End If
+        Dim colonSpace As Long = InStr(findText, ": ")
+        If colonSpace > 1 And colonSpace <= 8 Then
+            Dim prefixDigits As String = Left$(findText, colonSpace - 1)
+            Dim onlyDigits As Boolean = True
+            Dim d As Long
+            For d = 1 To Len(prefixDigits)
+                Dim dc As String = Mid$(prefixDigits, d, 1)
+                If dc < "0" Or dc > "9" Then
+                    onlyDigits = False
+                    Exit For
+                End If
+            Next
+            If onlyDigits Then
+                hint = hint & " Looks like display line numbers (e.g. '" & prefixDigits & ": ') were copied into your anchor; omit line number prefixes."
+            End If
+        End If
+        If hint = "" Then
+            hint = " The text is not in the file (it may differ in indentation, spacing or wording)."
+        End If
+        AnchorHint = hint
+    End Function
+
+    ' One string argument of a tool's parameters.
+    Private Function ArgStr(ByVal name As String, ByVal desc As String) As String
+        ArgStr = mJson.Quote(name) & ": {" & mJson.Q() & "type" & mJson.Q() & ": " & _
+            mJson.Quote("string") & ", " & mJson.Q() & "description" & mJson.Q() & ": " & _
+            mJson.Quote(desc) & "}"
+    End Function
+
+    Private Function ArgInt(ByVal name As String, ByVal desc As String) As String
+        ArgInt = mJson.Quote(name) & ": {" & mJson.Q() & "type" & mJson.Q() & ": " & _
+            mJson.Quote("integer") & ", " & mJson.Q() & "description" & mJson.Q() & ": " & _
+            mJson.Quote(desc) & "}"
+    End Function
+
+    Private Function ArgBool(ByVal name As String, ByVal desc As String) As String
+        ArgBool = mJson.Quote(name) & ": {" & mJson.Q() & "type" & mJson.Q() & ": " & _
+            mJson.Quote("boolean") & ", " & mJson.Q() & "description" & mJson.Q() & ": " & _
+            mJson.Quote(desc) & "}"
+    End Function
+
+    ' The "edits" array property shared by replace_text/insert_text/delete_text:
+    ' an array of 1-8 objects, each with itemProps/itemRequired -- the exact
+    ' shape of that tool's own top-level operation. Mirrors mFormTools's
+    ' add_form_control "controls" batch property.
+    Private Function EditsProp(ByVal desc As String, ByVal itemProps As String, _
+                               ParamArray itemRequired() As Variant) As String
+        Dim reqText As String = ""
+        Dim i As Long
+        For i = LBound(itemRequired) To UBound(itemRequired)
+            If Len(reqText) > 0 Then reqText = reqText & ", "
+            reqText = reqText & mJson.Quote(CStr(itemRequired(i)))
+        Next
+        EditsProp = mJson.Quote("edits") & ": {" & mJson.Q() & "type" & mJson.Q() & ": " & mJson.Quote("array") & ", " & _
+            mJson.Q() & "description" & mJson.Q() & ": " & mJson.Quote(desc) & ", " & _
+            mJson.Q() & "items" & mJson.Q() & ": {" & mJson.Q() & "type" & mJson.Q() & ": " & mJson.Quote("object") & ", " & _
+                mJson.Q() & "properties" & mJson.Q() & ": {" & itemProps & "}, " & _
+                mJson.Q() & "required" & mJson.Q() & ": [" & reqText & "], " & _
+                mJson.Q() & "additionalProperties" & mJson.Q() & ": false}, " & _
+            mJson.Q() & "minItems" & mJson.Q() & ": 1, " & mJson.Q() & "maxItems" & mJson.Q() & ": 8}"
+    End Function
+
+    ' Runs one tool call against the active code editor and returns what to
+    ' tell the model. A tool that cannot run says why in its result instead
+    ' of failing the whole turn.
+    '
+    ' Resolve once before opening; polling is pinned to this validated target.
+    Public Function ResolveReadTarget(ByVal host As Host, ByVal call As AiToolCall, ByVal formRequestBox As HtmlElement) As String
+        On Error GoTo Unavailable
+        Dim rawArgs As String = call.Arguments
+        If Len(Trim$(rawArgs)) = 0 Then rawArgs = "{}"
+        Dim args As JsonValue
+        Set args = mJson.Parse(rawArgs)
+        If args Is Nothing Then Exit Function
+        If args.Kind <> "object" Then Exit Function
+        Dim requestedNode As JsonValue
+        Set requestedNode = mJson.At(args, "path")
+        If Not requestedNode Is Nothing Then
+            If requestedNode.Kind <> "string" Then Exit Function
+        End If
+        Dim requested As String = mJson.AtText(args, "path")
+        If Len(requested) > 0 Then
+            ResolveReadTarget = mContext.ProjectSourcePath(host, requested)
+            Exit Function
+        End If
+        Dim companion As String = mFormTools.OpenDesignerSource(formRequestBox)
+        If Len(companion) = 0 Then companion = mFormTools.CompanionTwinOfOpenDesigner(host)
+        If Len(companion) > 0 Then
+            ResolveReadTarget = mContext.ProjectSourcePath(host, companion)
+            If Len(ResolveReadTarget) > 0 Then Exit Function
+        End If
+        ResolveReadTarget = mContext.UniqueOpenSourcePath(host)
+        If Len(ResolveReadTarget) > 0 Then Exit Function
+        ResolveReadTarget = mContext.UniqueProjectSource(host)
+    Unavailable:
+    End Function
+
+    Public Function TryReadExact(ByVal host As Host, ByVal sourcePath As String, ByRef text As String) As Boolean
+        On Error GoTo Unavailable
+        text = ""
+        Dim sourceEditor As CodeEditor
+        Set sourceEditor = mContext.ExactCodeEditor(host, sourcePath)
+        If sourceEditor Is Nothing Then Exit Function
+        text = sourceEditor.Text
+        TryReadExact = True
+        Exit Function
+    Unavailable:
+        text = ""
+    End Function
+
+    ' hasRead says whether read_file has already run in this turn. A write
+    ' without it is refused: a model that writes before reading is working
+    ' from what it BELIEVES the file holds, and that produced VB6 code
+    ' (Private Sub Form_Load, Attribute VB_Name) pasted into a .twin file,
+    ' which does not compile.
+    Public Sub ParseReadRange(ByVal call As AiToolCall, ByRef startLine As Long, ByRef endLine As Long)
+        startLine = 0
+        endLine = 0
+        If call Is Nothing Then Exit Sub
+        Dim rawArgs As String = call.Arguments
+        If Len(Trim$(rawArgs)) = 0 Then Exit Sub
+        Dim args As JsonValue = mJson.Parse(rawArgs)
+        If args Is Nothing Then Exit Sub
+        If args.Kind <> "object" Then Exit Sub
+        Dim sNode As JsonValue = mJson.At(args, "start_line")
+        If Not sNode Is Nothing Then
+            If sNode.Kind = "number" And sNode.Num >= 1 And sNode.Num <= 2147483647 And sNode.Num = Fix(sNode.Num) Then
+                startLine = CLng(sNode.Num)
+            End If
+        End If
+        Dim eNode As JsonValue = mJson.At(args, "end_line")
+        If Not eNode Is Nothing Then
+            If eNode.Kind = "number" And eNode.Num >= 1 And eNode.Num <= 2147483647 And eNode.Num = Fix(eNode.Num) Then
+                endLine = CLng(eNode.Num)
+            End If
+        End If
+    End Sub
+
+    Public Function FormatReadForModel(ByVal rawText As String, ByVal filePath As String, _
+                                       ByVal startLine As Long, ByVal endLine As Long) As String
+        If Len(rawText) = 0 Then Exit Function
+        Dim flat As String = FlattenEndings(rawText)
+        Dim srcLines() As String = Split(flat, vbLf)
+        Dim totalLines As Long = UBound(srcLines) + 1
+        If totalLines <= 0 Then Exit Function
+        Dim lo As Long = 1
+        Dim hi As Long = totalLines
+        If startLine > 0 And endLine > 0 Then
+            lo = startLine
+            hi = endLine
+        ElseIf startLine > 0 Then
+            lo = startLine
+            hi = startLine + 399
+        ElseIf endLine > 0 Then
+            lo = 1
+            hi = endLine
+        End If
+        If lo < 1 Then lo = 1
+        If hi > totalLines Then hi = totalLines
+        If lo > hi Then
+            FormatReadForModel = "File: " & filePath & " (requested lines " & CStr(lo) & "-" & CStr(hi) & _
+                " exceed total " & CStr(totalLines) & " lines)"
+            Exit Function
+        End If
+        Dim out As String = "File: " & filePath & " (lines " & CStr(lo) & "-" & CStr(hi) & " of " & CStr(totalLines) & _
+            ") — line numbers (""N: "") are display-only; omit them in find_text/after_text."
+        Dim ln As Long
+        Dim lastShown As Long = lo - 1
+        Dim truncatedAt As Boolean = False
+        For ln = lo To hi
+            Dim row As String = CStr(ln) & ": " & srcLines(ln - 1)
+            If Len(out) + Len(row) + 90 > 36000 And ln > lo Then
+                truncatedAt = True
+                Exit For
+            End If
+            out = out & vbLf & row
+            lastShown = ln
+        Next
+        If truncatedAt Then
+            out = out & vbLf & "[truncated after line " & CStr(lastShown) & " of " & CStr(totalLines) & _
+                "; pass start_line=" & CStr(lastShown + 1) & " to continue]"
+        End If
+        FormatReadForModel = out
+    End Function
+
+    Private Function RunSearchProject(ByVal host As Host, ByVal args As JsonValue) As String
+        Dim qNode As JsonValue = mJson.At(args, "query")
+        If qNode Is Nothing Then
+            RunSearchProject = "error: query must be a non-empty string"
+            Exit Function
+        End If
+        If qNode.Kind <> "string" Then
+            RunSearchProject = "error: query must be a non-empty string"
+            Exit Function
+        End If
+        Dim query As String = qNode.Str
+        If Len(query) = 0 Or Len(query) > 200 Then
+            RunSearchProject = "error: query must be 1 to 200 characters"
+            Exit Function
+        End If
+        Dim caseSensitive As Boolean = False
+        Dim csNode As JsonValue = mJson.At(args, "case_sensitive")
+        If Not csNode Is Nothing Then
+            If csNode.Kind <> "bool" Then
+                RunSearchProject = "error: case_sensitive must be a boolean"
+                Exit Function
+            End If
+            caseSensitive = csNode.Flag
+        End If
+        Dim pathPrefix As String = LCase$(mContext.VirtualPath(mJson.AtText(args, "path_prefix")))
+        Dim paths As Collection = mContext.ListWritableSourcePaths(host)
+        If paths Is Nothing Then
+            RunSearchProject = "error: could not enumerate project sources"
+            Exit Function
+        End If
+        Dim compareMode As VbCompareMethod = IIf(caseSensitive, vbBinaryCompare, vbTextCompare)
+        Dim out As String = ""
+        Dim matchCount As Long = 0
+        Dim capHit As Boolean = False
+        Dim idx As Long
+        For idx = 1 To paths.Count
+            If capHit Then Exit For
+            Dim srcPath As String = CStr(paths(idx))
+            If Len(pathPrefix) = 0 Or InStr(1, LCase$(srcPath), pathPrefix, vbBinaryCompare) > 0 Then
+                Dim srcText As String = mContext.ReadProjectSourceText(host, srcPath)
+                If Len(srcText) > 0 Then
+                    Dim lines() As String = Split(FlattenEndings(srcText), vbLf)
+                    Dim li As Long
+                    For li = 0 To UBound(lines)
+                        Dim lineText As String = lines(li)
+                        If InStr(1, lineText, query, compareMode) > 0 Then
+                            Dim shown As String = Trim$(lineText)
+                            If Len(shown) > 180 Then shown = Left$(shown, 177) & "..."
+                            Dim row As String = srcPath & ":" & CStr(li + 1) & ": " & shown
+                            If matchCount >= 40 Or Len(out) + Len(row) + 60 > 6000 Then
+                                capHit = True
+                                Exit For
+                            End If
+                            If Len(out) > 0 Then out = out & vbLf
+                            out = out & row
+                            matchCount = matchCount + 1
+                        End If
+                    Next
+                End If
+            End If
+        Next
+        If matchCount = 0 Then
+            RunSearchProject = "no matches for " & mJson.Quote(query)
+        Else
+            If capHit Then out = out & vbLf & "... (truncated at " & CStr(matchCount) & " matches; narrow query or path_prefix)"
+            RunSearchProject = out
+        End If
+    End Function
+
+    Public Function Run(ByVal host As Host, ByVal call As AiToolCall, _
+                        ByVal hasRead As Boolean, ByVal readPath As String, _
+                        ByVal readText As String, _
+                        Optional ByVal formRequestBox As HtmlElement = Nothing, _
+                        Optional ByVal compileStateBox As HtmlElement = Nothing) As ToolCallResult
+        Dim r As New ToolCallResult
+        r.Text = ""
+        r.Wrote = False
+        On Error GoTo Failed
+        If call Is Nothing Then
+            r.Text = "error: no tool call"
+            Set Run = r
+            Exit Function
+        End If
+        Dim name As String = LCase$(call.Name)
+        Dim rawArgs As String = call.Arguments
+        If Len(Trim$(rawArgs)) = 0 Then rawArgs = "{}"
+        Dim args As JsonValue
+        Set args = mJson.Parse(rawArgs)
+        If name = "get_diagnostics" Then
+            r.Text = mCompile.ReadLiveDiagnostics(host, compileStateBox)
+            Set Run = r
+            Exit Function
+        ElseIf name = "search_project" Then
+            r.Text = RunSearchProject(host, args)
+            Set Run = r
+            Exit Function
+        End If
+        Dim requestedPath As String
+        requestedPath = mJson.AtText(args, "path")
+        If name = "read_file" And Len(requestedPath) > 0 Then
+            Dim sourcePath As String
+            sourcePath = mContext.ProjectSourcePath(host, requestedPath)
+            If Len(sourcePath) = 0 Then
+                r.Text = "error: path is not a writable source under the current project's Sources folder"
+                Set Run = r
+                Exit Function
+            End If
+            Dim currentEditor As CodeEditor
+            Set currentEditor = mContext.ActiveCodeEditor(host)
+            Dim mustOpen As Boolean
+            mustOpen = True
+            If Not currentEditor Is Nothing Then
+                mustOpen = (LCase$(mContext.VirtualPath(currentEditor.Path)) <> LCase$(sourcePath))
+            End If
+            If mustOpen Then
+                host.ActiveEditors.Open "twinbasic:" & sourcePath, 1, 1
+            End If
+        End If
+        Dim codeEditor As CodeEditor
+        Set codeEditor = mContext.ActiveCodeEditor(host)
+        If codeEditor Is Nothing Then
+            ' The user is often looking at the form designer while its .twin
+            ' code editor sits open in the background -- ActiveEditors then
+            ' exposes no CodeEditor at all. Resolve the companion twin (the
+            ' same chain read_form uses), open it, and if the editor is still
+            ' settling hand the model the exact path to retry with instead
+            ' of the old dead-end that made it ask the user for the path.
+            Dim companionTwin As String = mFormTools.OpenDesignerSource(formRequestBox)
+            If Len(companionTwin) = 0 Then companionTwin = mFormTools.CompanionTwinOfOpenDesigner(host)
+            If Len(companionTwin) > 0 Then
+                host.ActiveEditors.Open "twinbasic:" & companionTwin, 1, 1
+                Set codeEditor = mContext.ActiveCodeEditor(host)
+            End If
+            If codeEditor Is Nothing Then
+                If Len(companionTwin) > 0 Then
+                    r.Text = "error: " & companionTwin & " is opening; call read_file with {""path"":""" & companionTwin & """} again"
+                Else
+                    r.Text = "error: no .twin source is open and none could be located from an open form designer; call read_file with the file's ""path"" or open the .twin in the IDE"
+                End If
+                r.NeedsRead = True
+                Set Run = r
+                Exit Function
+            End If
+        End If
+        If name = "read_file" And Len(requestedPath) > 0 Then
+            If LCase$(mContext.VirtualPath(codeEditor.Path)) <> LCase$(sourcePath) Then
+                r.Text = "error: the requested source is opening; call read_file with the same path again"
+                r.NeedsRead = True
+                Set Run = r
+                Exit Function
+            End If
+        End If
+        r.FilePath = codeEditor.Path
+        Dim text As String = codeEditor.Text
+        If name <> "read_file" Then
+            If Not hasRead Then
+                r.Text = "error: call read_file first and use its exact text; " & _
+                    "do not write code from memory"
+                Set Run = r
+                Exit Function
+            End If
+            ' The remembered path can come from a form tool, which reports the
+            ' page-side virtual path ("/Project/Sources/X.twin"), while the
+            ' SDK reports its own spelling. Compare them normalised, like the
+            ' checks above do.
+            If LCase$(mContext.VirtualPath(codeEditor.Path)) <> LCase$(mContext.VirtualPath(readPath)) Then
+                r.Text = "error: the active file changed since read_file; read this file before writing"
+                r.NeedsRead = True
+                Set Run = r
+                Exit Function
+            End If
+            If text <> readText Then
+                r.Text = "error: the file changed since read_file; read it again before writing"
+                r.NeedsRead = True
+                Set Run = r
+                Exit Function
+            End If
+        End If
+        Select Case name
+            Case "read_file"
+                ' Empty SDK reads cannot distinguish a genuinely empty file
+                ' from an editor that is not ready. Existing write tools need
+                ' nonempty anchors, so stop rather than authorizing a blind edit.
+                If Len(text) = 0 Then
+                    r.Text = "error: the editor returned empty source; focus or reopen the source file and retry"
+                    r.StopTurn = True
+                Else
+                    r.Text = text
+                    r.ReadOk = True
+                End If
+            Case "replace_text"
+                Dim replaceEdits As JsonValue = mJson.At(args, "edits")
+                If Not replaceEdits Is Nothing Then
+                    If Not (mJson.At(args, "find_text") Is Nothing) Or Not (mJson.At(args, "new_text") Is Nothing) Then
+                        r.Text = "error: edits cannot be combined with find_text/new_text; put every replacement inside edits, or describe a single one at the top level"
+                    ElseIf replaceEdits.Kind <> "array" Or replaceEdits.Items.Count < 1 Or replaceEdits.Items.Count > 8 Then
+                        r.Text = "error: edits must be an array of 1 to 8 replacements"
+                    Else
+                        Dim replaceWorking As String = text
+                        Dim replaceNormalised As Boolean = False
+                        Dim replaceFailed As String = ""
+                        Dim replaceIndex As Long
+                        For replaceIndex = 1 To replaceEdits.Items.Count
+                            Dim replaceItem As JsonValue = replaceEdits.Items(replaceIndex)
+                            If replaceItem Is Nothing Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "] must be an object"
+                                Exit For
+                            ElseIf replaceItem.Kind <> "object" Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "] must be an object"
+                                Exit For
+                            End If
+                            Dim repFindNode As JsonValue = mJson.At(replaceItem, "find_text")
+                            If repFindNode Is Nothing Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].find_text must be a string"
+                                Exit For
+                            ElseIf repFindNode.Kind <> "string" Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].find_text must be a string"
+                                Exit For
+                            End If
+                            Dim repNewNode As JsonValue = mJson.At(replaceItem, "new_text")
+                            If repNewNode Is Nothing Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].new_text must be a string"
+                                Exit For
+                            ElseIf repNewNode.Kind <> "string" Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].new_text must be a string"
+                                Exit For
+                            End If
+                            Dim itemFind As String = repFindNode.Str
+                            Dim itemNew As String = repNewNode.Str
+                            If Len(itemFind) = 0 Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].find_text is empty"
+                                Exit For
+                            End If
+                            Dim replaceItemHit As AnchorHit = FindAnchor(replaceWorking, itemFind)
+                            If replaceItemHit.Pos = 0 Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].find_text was not found" & _
+                                    IIf(replaceIndex > 1, " (checked against the file AFTER the earlier edits in this call were applied)", "") & _
+                                    "." & AnchorHint(replaceWorking, itemFind) & _
+                                    " No part of this call was written; fix this edit (or its order) and resend the whole call."
+                                Exit For
+                            ElseIf replaceItemHit.MatchCount > 1 Then
+                                replaceFailed = "error: edits[" & CStr(replaceIndex) & "].find_text matched " & CStr(replaceItemHit.MatchCount) & _
+                                    " occurrences (lines " & replaceItemHit.MatchLines & "); include more surrounding context lines so it is unique. No part of this call was written."
+                                Exit For
+                            End If
+                            If MatchEndings(itemFind, replaceItemHit.FileUsesLf) <> MatchEndings(itemNew, replaceItemHit.FileUsesLf) Then
+                                replaceWorking = Left$(replaceWorking, replaceItemHit.Pos - 1) & MatchEndings(itemNew, replaceItemHit.FileUsesLf) & Mid$(replaceWorking, replaceItemHit.Pos + replaceItemHit.Length)
+                                If replaceItemHit.MatchedLf Then replaceNormalised = True
+                            End If
+                        Next
+                        If Len(replaceFailed) > 0 Then
+                            r.Text = replaceFailed
+                        ElseIf replaceWorking = text Then
+                            r.Text = "ok: no change; every replacement was already identical"
+                        Else
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = replaceWorking
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: applied " & CStr(replaceEdits.Items.Count) & " replacements" & IIf(replaceNormalised, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                Else
+                    Dim singleRepFindNode As JsonValue = mJson.At(args, "find_text")
+                    Dim singleRepNewNode As JsonValue = mJson.At(args, "new_text")
+                    If singleRepFindNode Is Nothing Then
+                        r.Text = "error: find_text must be a string"
+                    ElseIf singleRepFindNode.Kind <> "string" Then
+                        r.Text = "error: find_text must be a string"
+                    ElseIf singleRepNewNode Is Nothing Then
+                        r.Text = "error: new_text must be a string"
+                    ElseIf singleRepNewNode.Kind <> "string" Then
+                        r.Text = "error: new_text must be a string"
+                    ElseIf Len(singleRepFindNode.Str) = 0 Then
+                        r.Text = "error: find_text is empty"
+                    Else
+                        Dim findText As String = singleRepFindNode.Str
+                        Dim newText As String = singleRepNewNode.Str
+                        Dim repHit As AnchorHit = FindAnchor(text, findText)
+                        Dim pos As Long = repHit.Pos
+                        If pos = 0 Then
+                            r.Text = "error: find_text was not found in the file." & AnchorHint(text, findText) & _
+                                " Read the file again and retry with a SMALLER exact piece (one or two lines), or copy the text exactly as it appears."
+                        ElseIf repHit.MatchCount > 1 Then
+                            r.Text = "error: find_text matched " & CStr(repHit.MatchCount) & _
+                                " occurrences in the file (lines " & repHit.MatchLines & "); include more surrounding context lines so the anchor is unique."
+                        ElseIf MatchEndings(findText, repHit.FileUsesLf) = MatchEndings(newText, repHit.FileUsesLf) Then
+                            r.Text = "ok: no change; replacement is identical"
+                        Else
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = Left$(text, pos - 1) & MatchEndings(newText, repHit.FileUsesLf) & Mid$(text, pos + repHit.Length)
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: replaced 1 occurrence" & IIf(repHit.MatchedLf, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                End If
+            Case "insert_text"
+                Dim insertEdits As JsonValue = mJson.At(args, "edits")
+                If Not insertEdits Is Nothing Then
+                    If Not (mJson.At(args, "after_text") Is Nothing) Or Not (mJson.At(args, "text") Is Nothing) Then
+                        r.Text = "error: edits cannot be combined with after_text/text; put every insertion inside edits, or describe a single one at the top level"
+                    ElseIf insertEdits.Kind <> "array" Or insertEdits.Items.Count < 1 Or insertEdits.Items.Count > 8 Then
+                        r.Text = "error: edits must be an array of 1 to 8 insertions"
+                    Else
+                        Dim insertWorking As String = text
+                        Dim insertNormalised As Boolean = False
+                        Dim insertFailed As String = ""
+                        Dim insertedAny As Boolean = False
+                        Dim insertIndex As Long
+                        For insertIndex = 1 To insertEdits.Items.Count
+                            Dim insertItem As JsonValue = insertEdits.Items(insertIndex)
+                            If insertItem Is Nothing Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "] must be an object"
+                                Exit For
+                            ElseIf insertItem.Kind <> "object" Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "] must be an object"
+                                Exit For
+                            End If
+                            Dim insAfterNode As JsonValue = mJson.At(insertItem, "after_text")
+                            If insAfterNode Is Nothing Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "].after_text must be a string"
+                                Exit For
+                            ElseIf insAfterNode.Kind <> "string" Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "].after_text must be a string"
+                                Exit For
+                            End If
+                            Dim insTextNode As JsonValue = mJson.At(insertItem, "text")
+                            If insTextNode Is Nothing Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "].text must be a string"
+                                Exit For
+                            ElseIf insTextNode.Kind <> "string" Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "].text must be a string"
+                                Exit For
+                            End If
+                            Dim itemAfter As String = insAfterNode.Str
+                            Dim itemText As String = insTextNode.Str
+                            If Len(itemAfter) = 0 Then
+                                insertFailed = "error: edits[" & CStr(insertIndex) & "].after_text is empty"
+                                Exit For
+                            Else
+                                Dim insertItemHit As AnchorHit = FindAnchor(insertWorking, itemAfter)
+                                If insertItemHit.Pos = 0 Then
+                                    insertFailed = "error: edits[" & CStr(insertIndex) & "].after_text was not found" & _
+                                        IIf(insertIndex > 1, " (checked against the file AFTER the earlier edits in this call were applied)", "") & _
+                                        "." & AnchorHint(insertWorking, itemAfter) & _
+                                        " No part of this call was written; fix this edit (or its order) and resend the whole call."
+                                    Exit For
+                                ElseIf insertItemHit.MatchCount > 1 Then
+                                    insertFailed = "error: edits[" & CStr(insertIndex) & "].after_text matched " & CStr(insertItemHit.MatchCount) & _
+                                        " occurrences (lines " & insertItemHit.MatchLines & "); include more surrounding context lines so it is unique. No part of this call was written."
+                                    Exit For
+                                End If
+                                If Len(itemText) > 0 Then
+                                    Dim insertAt As Long = insertItemHit.Pos + insertItemHit.Length
+                                    If insertAt <= Len(insertWorking) Then
+                                        If Mid$(insertWorking, insertAt, 1) = vbCr Then
+                                            insertAt = insertAt + 1
+                                            If insertAt <= Len(insertWorking) Then
+                                                If Mid$(insertWorking, insertAt, 1) = vbLf Then insertAt = insertAt + 1
+                                            End If
+                                        ElseIf Mid$(insertWorking, insertAt, 1) = vbLf Then
+                                            insertAt = insertAt + 1
+                                        End If
+                                    End If
+                                    insertWorking = Left$(insertWorking, insertAt - 1) & MatchEndings(itemText, insertItemHit.FileUsesLf) & Mid$(insertWorking, insertAt)
+                                    If insertItemHit.MatchedLf Then insertNormalised = True
+                                    insertedAny = True
+                                End If
+                            End If
+                        Next
+                        If Len(insertFailed) > 0 Then
+                            r.Text = insertFailed
+                        ElseIf Not insertedAny Then
+                            r.Text = "ok: no change; every inserted text was empty"
+                        Else
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = insertWorking
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: applied " & CStr(insertEdits.Items.Count) & " insertions" & IIf(insertNormalised, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                Else
+                    Dim singleInsAfterNode As JsonValue = mJson.At(args, "after_text")
+                    Dim singleInsTextNode As JsonValue = mJson.At(args, "text")
+                    If singleInsAfterNode Is Nothing Then
+                        r.Text = "error: after_text must be a string"
+                    ElseIf singleInsAfterNode.Kind <> "string" Then
+                        r.Text = "error: after_text must be a string"
+                    ElseIf singleInsTextNode Is Nothing Then
+                        r.Text = "error: text must be a string"
+                    ElseIf singleInsTextNode.Kind <> "string" Then
+                        r.Text = "error: text must be a string"
+                    ElseIf Len(singleInsAfterNode.Str) = 0 Then
+                        r.Text = "error: after_text is empty"
+                    Else
+                        Dim afterText As String = singleInsAfterNode.Str
+                        Dim insText As String = singleInsTextNode.Str
+                        Dim insHit As AnchorHit = FindAnchor(text, afterText)
+                        Dim aPos As Long = insHit.Pos
+                        If aPos = 0 Then
+                            r.Text = "error: after_text was not found in the file." & AnchorHint(text, afterText) & _
+                                " Read the file again and retry with a SMALLER exact piece (one or two lines), or copy the text exactly as it appears."
+                        ElseIf insHit.MatchCount > 1 Then
+                            r.Text = "error: after_text matched " & CStr(insHit.MatchCount) & _
+                                " occurrences in the file (lines " & insHit.MatchLines & "); include more surrounding context lines so the anchor is unique."
+                        ElseIf Len(insText) = 0 Then
+                            r.Text = "ok: no change; inserted text is empty"
+                        Else
+                            ' InStr is 1-based: the first character after the
+                            ' anchor is aPos + Len(anchor). Keep through at - 1,
+                            ' then resume at at; otherwise one following character
+                            ' (often CR from CRLF) moves ahead of the insertion.
+                            Dim at As Long = aPos + insHit.Length
+                            ' Skip the whole line ending: in a CRLF file the
+                            ' anchor ends with CR, and inserting there would put
+                            ' the text between the CR and the LF.
+                            If at <= Len(text) Then
+                                If Mid$(text, at, 1) = vbCr Then
+                                    at = at + 1
+                                    If at <= Len(text) Then
+                                        If Mid$(text, at, 1) = vbLf Then at = at + 1
+                                    End If
+                                ElseIf Mid$(text, at, 1) = vbLf Then
+                                    at = at + 1
+                                End If
+                            End If
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = Left$(text, at - 1) & MatchEndings(insText, insHit.FileUsesLf) & Mid$(text, at)
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: inserted text" & IIf(insHit.MatchedLf, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                End If
+            Case "delete_text"
+                Dim deleteEdits As JsonValue = mJson.At(args, "edits")
+                If Not deleteEdits Is Nothing Then
+                    If Not (mJson.At(args, "find_text") Is Nothing) Then
+                        r.Text = "error: edits cannot be combined with find_text; put every deletion inside edits, or describe a single one at the top level"
+                    ElseIf deleteEdits.Kind <> "array" Or deleteEdits.Items.Count < 1 Or deleteEdits.Items.Count > 8 Then
+                        r.Text = "error: edits must be an array of 1 to 8 deletions"
+                    Else
+                        Dim deleteWorking As String = text
+                        Dim deleteNormalised As Boolean = False
+                        Dim deleteFailed As String = ""
+                        Dim deleteIndex As Long
+                        For deleteIndex = 1 To deleteEdits.Items.Count
+                            Dim deleteItem As JsonValue = deleteEdits.Items(deleteIndex)
+                            If deleteItem Is Nothing Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "] must be an object"
+                                Exit For
+                            ElseIf deleteItem.Kind <> "object" Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "] must be an object"
+                                Exit For
+                            End If
+                            Dim delFindNode As JsonValue = mJson.At(deleteItem, "find_text")
+                            If delFindNode Is Nothing Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "].find_text must be a string"
+                                Exit For
+                            ElseIf delFindNode.Kind <> "string" Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "].find_text must be a string"
+                                Exit For
+                            End If
+                            Dim itemDel As String = delFindNode.Str
+                            If Len(itemDel) = 0 Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "].find_text is empty"
+                                Exit For
+                            End If
+                            Dim deleteItemHit As AnchorHit = FindAnchor(deleteWorking, itemDel)
+                            If deleteItemHit.Pos = 0 Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "].find_text was not found" & _
+                                    IIf(deleteIndex > 1, " (checked against the file AFTER the earlier edits in this call were applied)", "") & _
+                                    "." & AnchorHint(deleteWorking, itemDel) & _
+                                    " No part of this call was written; fix this edit (or its order) and resend the whole call."
+                                Exit For
+                            ElseIf deleteItemHit.MatchCount > 1 Then
+                                deleteFailed = "error: edits[" & CStr(deleteIndex) & "].find_text matched " & CStr(deleteItemHit.MatchCount) & _
+                                    " occurrences (lines " & deleteItemHit.MatchLines & "); include more surrounding context lines so it is unique. No part of this call was written."
+                                Exit For
+                            End If
+                            deleteWorking = Left$(deleteWorking, deleteItemHit.Pos - 1) & Mid$(deleteWorking, deleteItemHit.Pos + deleteItemHit.Length)
+                            If deleteItemHit.MatchedLf Then deleteNormalised = True
+                        Next
+                        If Len(deleteFailed) > 0 Then
+                            r.Text = deleteFailed
+                        Else
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = deleteWorking
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: applied " & CStr(deleteEdits.Items.Count) & " deletions" & IIf(deleteNormalised, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                Else
+                    Dim singleDelNode As JsonValue = mJson.At(args, "find_text")
+                    If singleDelNode Is Nothing Then
+                        r.Text = "error: find_text must be a string"
+                    ElseIf singleDelNode.Kind <> "string" Then
+                        r.Text = "error: find_text must be a string"
+                    ElseIf Len(singleDelNode.Str) = 0 Then
+                        r.Text = "error: find_text is empty"
+                    Else
+                        Dim delText As String = singleDelNode.Str
+                        Dim delHit As AnchorHit = FindAnchor(text, delText)
+                        Dim dPos As Long = delHit.Pos
+                        If dPos = 0 Then
+                            r.Text = "error: find_text was not found in the file." & AnchorHint(text, delText) & _
+                                " Read the file again and retry with a SMALLER exact piece (one or two lines), or copy the text exactly as it appears."
+                        ElseIf delHit.MatchCount > 1 Then
+                            r.Text = "error: find_text matched " & CStr(delHit.MatchCount) & _
+                                " occurrences in the file (lines " & delHit.MatchLines & "); include more surrounding context lines so the anchor is unique."
+                        Else
+                            r.BeforeText = text
+                            r.BeforePath = codeEditor.Path
+                            codeEditor.Text = Left$(text, dPos - 1) & Mid$(text, dPos + delHit.Length)
+                            r.AfterText = codeEditor.Text
+                            r.Wrote = (r.AfterText <> r.BeforeText)
+                            r.Text = "ok: deleted text" & IIf(delHit.MatchedLf, " (line endings normalised to the file's)", "")
+                        End If
+                    End If
+                End If
+            Case Else
+                r.Text = "error: unknown tool " & call.Name
+        End Select
+        Set Run = r
+        Exit Function
+    Failed:
+        r.Text = "error: " & call.Name & " failed: " & Err.Description
+        Set Run = r
+    End Function
+
+    ' The assistant turn the model's tool call came from, as the request must
+    ' echo it back: content plus every tool_call.
+    Public Function AssistantTurnJson(ByVal content As String, ByVal calls As Collection, _
+                                      Optional ByVal nativeThinkingBlocksJson As String = "") As String
+        Dim items As String = ""
+        Dim i As Long
+        For i = 1 To calls.Count
+            Dim call As AiToolCall = calls(i)
+            If Len(items) > 0 Then items = items & ", "
+            Dim nativeIdField As String = ""
+            If call.NativeId Then nativeIdField = ", " & mJson.BoolField("_native_id", True)
+            Dim thoughtSigField As String = ""
+            If Len(call.ThoughtSignature) > 0 Then thoughtSigField = ", " & mJson.Field("_thought_signature", call.ThoughtSignature)
+            Dim callArgs As String = call.Arguments
+            If Len(Trim$(callArgs)) = 0 Then callArgs = "{}"
+            items = items & "{" & mJson.Q() & "id" & mJson.Q() & ": " & mJson.Quote(call.Id) & nativeIdField & thoughtSigField & _
+                ", " & mJson.Q() & "type" & mJson.Q() & ": " & mJson.Quote("function") & _
+                ", " & mJson.Q() & "function" & mJson.Q() & ": {" & _
+                mJson.Q() & "name" & mJson.Q() & ": " & mJson.Quote(call.Name) & ", " & _
+                mJson.Q() & "arguments" & mJson.Q() & ": " & mJson.Quote(callArgs) & "}}"
+        Next
+        Dim thinkingField As String = ""
+        If Len(nativeThinkingBlocksJson) > 0 Then thinkingField = ", " & mJson.RawField("_native_thinking_blocks", nativeThinkingBlocksJson)
+        AssistantTurnJson = "{" & mJson.Q() & "role" & mJson.Q() & ": " & mJson.Quote("assistant") & _
+            ", " & mJson.Q() & "content" & mJson.Q() & ": " & mJson.Quote(content) & _
+            thinkingField & _
+            ", " & mJson.Q() & "tool_calls" & mJson.Q() & ": [" & items & "]}"
+    End Function
+
+    ' The "tool" turn that carries one result back to the model.
+    Public Function ToolTurnJson(ByVal callId As String, ByVal resultText As String) As String
+        ToolTurnJson = "{" & mJson.Q() & "role" & mJson.Q() & ": " & mJson.Quote("tool") & _
+            ", " & mJson.Q() & "tool_call_id" & mJson.Q() & ": " & mJson.Quote(callId) & _
+            ", " & mJson.Q() & "content" & mJson.Q() & ": " & mJson.Quote(resultText) & "}"
+    End Function
+
+End Module
